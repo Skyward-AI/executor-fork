@@ -20,7 +20,7 @@ import type { Layer } from "effect";
 //     forwarded to the provider and override the gateway's stored BYOK key.
 // ---------------------------------------------------------------------------
 
-export const JEV_MODEL = "jev-1.13.0";
+export const JEV_MODEL = "jev-1.16.0";
 
 // Jev caps the state it reasons over; questions are billed against a larger total.
 // Both are in CHARACTERS here (~3 per token) because that is what a caller can
