@@ -12,7 +12,7 @@
   "triggers": { "crons": ["* * * * *", "7 * * * *"] },
   "observability": {
     "enabled": true,
-    "traces": { "enabled": true, "head_sampling_rate": 1 },
+    "traces": { "enabled": false, "head_sampling_rate": 1 },
   },
   // The web UI (Workers Static Assets) — the shared multiplayer SPA built by
   // `vite build` into ./dist. `single-page-application` serves index.html for
