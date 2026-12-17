@@ -1,6 +1,6 @@
 import { Effect } from "effect";
 
-import { askJev, JEV_STATE_CHAR_BUDGET, type JevGatewayConfig, type JevQuestion } from "./jev";
+import { askJev, type JevGatewayConfig, type JevQuestion } from "./jev";
 import {
   defaultToolDiscoveryProvider,
   matchesNamespace,
@@ -22,7 +22,7 @@ import {
 // the job, so the semantic scorer does it and the lexical one stands by for when
 // Jev is unavailable.
 //
-// The catalog is scored in SHARDS sized by Jev's state budget rather than a
+// The catalog is scored in SHARDS sized by a fixed character budget rather than a
 // guessed tool count, because what fills that budget is description length, not
 // the number of tools: a handful of verbose MCP tools can outweigh a hundred
 // terse ones. Shards run in parallel and their scores merge into one ranking, so
@@ -35,11 +35,10 @@ import {
 const MIN_PROBABILITY = 0.3;
 
 /**
- * How much of Jev's state budget one shard may use. Headroom is left for the
- * questions, which are billed against a larger total but still share the state
- * ceiling with the longest one.
+ * Characters of catalog one shard may carry. Pinned rather than derived from
+ * Jev's state ceiling: ranking accuracy at larger shards is not measured yet.
  */
-const SHARD_CHAR_BUDGET = Math.floor(JEV_STATE_CHAR_BUDGET * 0.6);
+export const JEV_SHARD_CHAR_BUDGET = Math.floor(32_000 * 3 * 0.6);
 
 /** A single tool's description is truncated to this before scoring: a verbose
  *  one would otherwise consume a shard on its own, and the opening sentence is
@@ -124,7 +123,7 @@ export const makeJevToolDiscoveryProvider = (
         let shardChars = 0;
         for (const tool of candidates) {
           const cost = describeTool(tool).length + 1;
-          if (shard.length > 0 && shardChars + cost > SHARD_CHAR_BUDGET) {
+          if (shard.length > 0 && shardChars + cost > JEV_SHARD_CHAR_BUDGET) {
             shards.push(shard);
             shard = [];
             shardChars = 0;

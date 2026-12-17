@@ -22,11 +22,12 @@ import type { Layer } from "effect";
 
 export const JEV_MODEL = "jev-1.16.0";
 
-// Jev caps the state it reasons over; questions are billed against a larger total.
-// Both are in CHARACTERS here (~3 per token) because that is what a caller can
-// cheaply measure before paying for a request that would be rejected.
-export const JEV_STATE_CHAR_BUDGET = 32_000 * 3;
-export const JEV_TOTAL_CHAR_BUDGET = 64_000 * 3;
+// With the long-context header Jev accepts 262k tokens for both the state plus
+// its longest question and the total. Both are in CHARACTERS here (~3 per token)
+// because that is what a caller can cheaply measure before paying for a request
+// that would be rejected.
+export const JEV_STATE_CHAR_BUDGET = 262_000 * 3;
+export const JEV_TOTAL_CHAR_BUDGET = 262_000 * 3;
 
 const JEV_GATEWAY_METADATA = JSON.stringify({ call_name: "jev", flow: "executor" });
 
@@ -165,6 +166,7 @@ export const askJev = (options: AskJevOptions): Effect.Effect<readonly JevAnswer
       HttpClientRequest.setHeaders({
         "Content-Type": "application/json",
         "cf-aig-metadata": JEV_GATEWAY_METADATA,
+        "TypeSafe-Danger-Zone-Long-Context": "true",
         ...(token === undefined ? {} : { "cf-aig-authorization": `Bearer ${token}` }),
       }),
       HttpClientRequest.bodyJsonUnsafe({

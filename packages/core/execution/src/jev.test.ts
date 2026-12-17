@@ -2,7 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { Effect, Layer, Predicate, Ref } from "effect";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http";
 
-import { JEV_MODEL, JEV_STATE_CHAR_BUDGET, JevError, askJev } from "./jev";
+import { JEV_MODEL, JEV_STATE_CHAR_BUDGET, JEV_TOTAL_CHAR_BUDGET, JevError, askJev } from "./jev";
 
 interface RecordedRequest {
   readonly url: string;
@@ -28,9 +28,7 @@ const recordingClient = (
           // string — reading the wrong field silently captured "" and made every
           // body assertion vacuous.
           const raw =
-            typeof request.body === "object" &&
-            request.body !== null &&
-            "body" in request.body
+            typeof request.body === "object" && request.body !== null && "body" in request.body
               ? request.body.body
               : undefined;
           const body =
@@ -81,7 +79,8 @@ describe("askJev", () => {
         { id: "a", probability: 0.9 },
         { id: "b", probability: 0.1 },
       ]);
-    }));
+    }),
+  );
 
   it.effect("posts to the gateway's custom-provider path, re-supplying the version segment", () =>
     Effect.gen(function* () {
@@ -96,7 +95,8 @@ describe("askJev", () => {
       expect(request?.url).toBe(
         "https://gateway.ai.cloudflare.com/v1/acct/staging-gateway/custom-typesafe/v1/systemone",
       );
-    }));
+    }),
+  );
 
   it.effect("authenticates with cf-aig-authorization and NEVER an Authorization header", () =>
     Effect.gen(function* () {
@@ -112,7 +112,22 @@ describe("askJev", () => {
       // An Authorization header would be forwarded to the provider and override
       // the gateway's stored BYOK key, so the request must never carry one.
       expect(request?.headers["authorization"]).toBeUndefined();
-    }));
+    }),
+  );
+
+  it.effect("opts every call into Jev long-context", () =>
+    Effect.gen(function* () {
+      const { layer, requests } = yield* recordingClient();
+      yield* askJev({
+        config: CONFIG,
+        state: "s",
+        questions: [{ id: "a", instructions: "q" }],
+        httpClientLayer: layer,
+      });
+      const [request] = yield* Ref.get(requests);
+      expect(request?.headers["typesafe-danger-zone-long-context"]).toBe("true");
+    }),
+  );
 
   it.effect("attributes the call in the AI Gateway logs with cf-aig-metadata", () =>
     Effect.gen(function* () {
@@ -125,58 +140,63 @@ describe("askJev", () => {
       });
       const [request] = yield* Ref.get(requests);
       expect(request?.headers["cf-aig-metadata"]).toBe('{"call_name":"jev","flow":"executor"}');
-    }));
+    }),
+  );
 
-  it.effect("resolves the token per call, so a rotated secret is picked up without redeploying", () =>
-    Effect.gen(function* () {
-      const { layer, requests } = yield* recordingClient();
-      let issued = 0;
-      const rotating = {
-        accountId: "acct",
-        gatewayId: "staging-gateway",
-        authToken: () => Promise.resolve(`token-${(issued += 1)}`),
-      };
-      const ask = () =>
-        askJev({
-          config: rotating,
-          state: "s",
-          questions: [{ id: "a", instructions: "q" }],
-          httpClientLayer: layer,
-        });
-      yield* ask();
-      yield* ask();
+  it.effect(
+    "resolves the token per call, so a rotated secret is picked up without redeploying",
+    () =>
+      Effect.gen(function* () {
+        const { layer, requests } = yield* recordingClient();
+        let issued = 0;
+        const rotating = {
+          accountId: "acct",
+          gatewayId: "staging-gateway",
+          authToken: () => Promise.resolve(`token-${(issued += 1)}`),
+        };
+        const ask = () =>
+          askJev({
+            config: rotating,
+            state: "s",
+            questions: [{ id: "a", instructions: "q" }],
+            httpClientLayer: layer,
+          });
+        yield* ask();
+        yield* ask();
 
-      const sent = yield* Ref.get(requests);
-      expect(sent[0]?.headers["cf-aig-authorization"]).toBe("Bearer token-1");
-      expect(sent[1]?.headers["cf-aig-authorization"]).toBe("Bearer token-2");
-    }));
+        const sent = yield* Ref.get(requests);
+        expect(sent[0]?.headers["cf-aig-authorization"]).toBe("Bearer token-1");
+        expect(sent[1]?.headers["cf-aig-authorization"]).toBe("Bearer token-2");
+      }),
+  );
 
-  it.effect("fails clearly when the secret cannot be resolved, instead of calling unauthenticated", () =>
-    Effect.gen(function* () {
-      const { layer, requests } = yield* recordingClient();
-      const error = yield* Effect.flip(
-        askJev({
-          config: {
-            accountId: "acct",
-            gatewayId: "g",
-            // A store read that fails, produced by Effect rather than a hand-rolled
-            // rejection — the binding's `get()` returns a promise, so this is the
-            // honest shape of the Secrets Store being unavailable.
-            authToken: () =>
-              Effect.runPromise(
-                Effect.fail(new JevError({ message: "store unavailable" })),
-              ),
-          },
-          state: "s",
-          questions: [{ id: "a", instructions: "q" }],
-          httpClientLayer: layer,
-        }),
-      );
-      expect(Predicate.isTagged(error, "JevError")).toBe(true);
-      // An unauthenticated call would 401 and read as "Jev is broken" rather
-      // than "the secret could not be read".
-      expect(yield* Ref.get(requests)).toHaveLength(0);
-    }));
+  it.effect(
+    "fails clearly when the secret cannot be resolved, instead of calling unauthenticated",
+    () =>
+      Effect.gen(function* () {
+        const { layer, requests } = yield* recordingClient();
+        const error = yield* Effect.flip(
+          askJev({
+            config: {
+              accountId: "acct",
+              gatewayId: "g",
+              // A store read that fails, produced by Effect rather than a hand-rolled
+              // rejection — the binding's `get()` returns a promise, so this is the
+              // honest shape of the Secrets Store being unavailable.
+              authToken: () =>
+                Effect.runPromise(Effect.fail(new JevError({ message: "store unavailable" }))),
+            },
+            state: "s",
+            questions: [{ id: "a", instructions: "q" }],
+            httpClientLayer: layer,
+          }),
+        );
+        expect(Predicate.isTagged(error, "JevError")).toBe(true);
+        // An unauthenticated call would 401 and read as "Jev is broken" rather
+        // than "the secret could not be read".
+        expect(yield* Ref.get(requests)).toHaveLength(0);
+      }),
+  );
 
   it.effect("sends the model and keys questions by id", () =>
     Effect.gen(function* () {
@@ -191,7 +211,8 @@ describe("askJev", () => {
       expect(request?.body).toContain(`"model":"${JEV_MODEL}"`);
       expect(request?.body).toContain(`"state":"the state"`);
       expect(request?.body).toContain(`"tool-1":{"type":"noul","instructions":"matches?"}`);
-    }));
+    }),
+  );
 
   it.effect("refuses a duplicate question id instead of silently dropping one", () =>
     Effect.gen(function* () {
@@ -208,7 +229,8 @@ describe("askJev", () => {
         }),
       );
       expect(Predicate.isTagged(error, "JevError")).toBe(true);
-    }));
+    }),
+  );
 
   it.effect("refuses a state over budget rather than paying for a rejected request", () =>
     Effect.gen(function* () {
@@ -223,7 +245,45 @@ describe("askJev", () => {
       );
       expect(Predicate.isTagged(error, "JevError")).toBe(true);
       expect(yield* Ref.get(requests)).toHaveLength(0);
-    }));
+    }),
+  );
+
+  it("budgets for the 262k-token long-context ceiling at roughly 3 characters per token", () => {
+    expect(JEV_STATE_CHAR_BUDGET).toBe(786_000);
+    expect(JEV_TOTAL_CHAR_BUDGET).toBe(786_000);
+  });
+
+  it.effect("accepts a state past the old 96k-character ceiling but under the new one", () =>
+    Effect.gen(function* () {
+      const { layer, requests } = yield* recordingClient();
+      yield* askJev({
+        config: CONFIG,
+        state: "x".repeat(200_000),
+        questions: [{ id: "a", instructions: "q" }],
+        httpClientLayer: layer,
+      });
+      expect(yield* Ref.get(requests)).toHaveLength(1);
+    }),
+  );
+
+  it.effect("refuses questions that push the total past the ceiling", () =>
+    Effect.gen(function* () {
+      const { layer, requests } = yield* recordingClient();
+      const error = yield* Effect.flip(
+        askJev({
+          config: CONFIG,
+          state: "x".repeat(500_000),
+          questions: [
+            { id: "a", instructions: "y".repeat(150_000) },
+            { id: "b", instructions: "y".repeat(150_000) },
+          ],
+          httpClientLayer: layer,
+        }),
+      );
+      expect(Predicate.isTagged(error, "JevError")).toBe(true);
+      expect(yield* Ref.get(requests)).toHaveLength(0);
+    }),
+  );
 
   it.effect("makes no call at all when there is nothing to ask", () =>
     Effect.gen(function* () {
@@ -236,13 +296,12 @@ describe("askJev", () => {
       });
       expect(answers).toEqual([]);
       expect(yield* Ref.get(requests)).toHaveLength(0);
-    }));
+    }),
+  );
 
   it.effect("fails on a non-2xx instead of reporting no matches", () =>
     Effect.gen(function* () {
-      const { layer } = yield* recordingClient(
-        () => new Response("nope", { status: 500 }),
-      );
+      const { layer } = yield* recordingClient(() => new Response("nope", { status: 500 }));
       const error = yield* Effect.flip(
         askJev({
           config: CONFIG,
@@ -252,13 +311,13 @@ describe("askJev", () => {
         }),
       );
       expect(error.status).toBe(500);
-    }));
+    }),
+  );
 
   it.effect("drops an answer Jev declined to score rather than reading it as zero", () =>
     Effect.gen(function* () {
       const { layer } = yield* recordingClient(
-        () =>
-          new Response(`{"answers":{"a":{"noul":0.5},"b":{}}}`, { status: 200 }),
+        () => new Response(`{"answers":{"a":{"noul":0.5},"b":{}}}`, { status: 200 }),
       );
       const answers = yield* askJev({
         config: CONFIG,
@@ -272,5 +331,6 @@ describe("askJev", () => {
       // "no opinion" must not become "score 0" — that would rank a tool as a
       // confident non-match instead of an unknown.
       expect(answers).toEqual([{ id: "a", probability: 0.5 }]);
-    }));
+    }),
+  );
 });
