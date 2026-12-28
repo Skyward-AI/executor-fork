@@ -162,7 +162,7 @@ const emitResponse = (ws: FakeWebSocket, message: { readonly id: number | string
     new MessageEvent("message", {
       data: JSON.stringify({
         close: close ? true : undefined,
-        event: `event: message\\ndata: ${JSON.stringify(message)}\\n\\n`,
+        event: `event: message\ndata: ${JSON.stringify(message)}\n\n`,
         respondedIds: [message.id],
         type: "cf_mcp_agent_event",
       }),
@@ -220,7 +220,7 @@ describe("POST bridge: lost-execution visibility", () => {
     const body = await drained;
 
     expect(body, "the delivered result is the only frame on the wire").toBe(
-      `event: message\\ndata: ${JSON.stringify(result)}\\n\\n`,
+      `event: message\ndata: ${JSON.stringify(result)}\n\n`,
     );
     expect(errorFrames(body)).toEqual([]);
     expect(ws.closeCode, "the happy-path close is unchanged").toBe(1000);
