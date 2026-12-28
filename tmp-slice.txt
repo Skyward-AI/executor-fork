@@ -1,0 +1,36 @@
++\t\t\t\t\tws.addEventListener("error", (error) => {
++\t\t\t\t\t\tasync function onError(_error) {
++\t\t\t\t\t\t\t// The DO end of the bridge failed. Nothing still
++\t\t\t\t\t\t\t// outstanding will ever be answered.
++\t\t\t\t\t\t\tawait __finishAbnormally("session_reset", { bridge: "error", error: String(_error?.message ?? _error ?? "") });
+ \t\t\t\t\t}
+ \t\t\t\t\tonError(error).catch(console.error);
+ \t\t\t\t});
+-\t\t\t\tws.addEventListener("close", () => {
+-\t\t\t\t\tasync function onClose() {
+-\t\t\t\t\t\tclearInterval(keepAlive);
+-\t\t\t\t\t\tawait writer.close().catch(() => {});
++\t\t\t\t\tws.addEventListener("close", (event) => {
++\t\t\t\t\t\tasync function onClose(closeEvent) {
++\t\t\t\t\t\t\t// 1000/"SSE response delivered" is this bridge's OWN
++\t\t\t\t\t\t\t// happy-path close coming back round. Every other code —
++\t\t\t\t\t\t\t// including no code at all, which is what a reset Durable
++\t\t\t\t\t\t\t// Object produces — means the far end went away, so
++\t\t\t\t\t\t\t// anything unanswered gets a session_reset error. The
++\t\t\t\t\t\t\t// outstanding set makes this safe either way: after a
++\t\t\t\t\t\t\t// normal delivery it is empty and nothing is written.
++\t\t\t\t\t\t\tif (closeEvent?.code === 1000 && closeEvent?.reason === "SSE response delivered") {
++\t\t\t\t\t\t\t\t__finished = true;
++\t\t\t\t\t\t\t\tclearTimeout(__responseDeadline);
++\t\t\t\t\t\t\t\t__sseClosed = true;
++\t\t\t\t\t\t\t\tclearInterval(keepAlive);
++\t\t\t\t\t\t\t\tawait writer.close().catch(() => {});
++\t\t\t\t\t\t\t\treturn;
++\t\t\t\t\t\t\t}
++\t\t\t\t\t\t\tawait __finishAbnormally("session_reset", { bridge: "close", closeCode: closeEvent?.code ?? null, closeReason: closeEvent?.reason ?? null, wasClean: closeEvent?.wasClean ?? null });
+ \t\t\t\t\t}
+-\t\t\t\t\tonClose().catch(console.error);
++\t\t\t\t\tonClose(event).catch(console.error);
+ \t\t\t\t});
+ \t\t\t\treturn new Response(readable, {
+ \t\t\t\t\theaders: {
