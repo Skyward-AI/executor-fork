@@ -82,8 +82,8 @@ class QuickJsExecutionError extends Data.TaggedError("QuickJsExecutionError")<{
 }> {}
 
 // Long jobs (polling a machine run, parsing a large OpenAPI spec) need room,
-// so the default execution budget is sixty minutes unless a caller opts into less.
-const DEFAULT_TIMEOUT_MS = 60 * 60_000;
+// so the default execution budget is 120 minutes unless a caller opts into less.
+const DEFAULT_TIMEOUT_MS = 120 * 60_000;
 const DEFAULT_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_STACK_SIZE_BYTES = 1 * 1024 * 1024;
 const EXECUTION_FILENAME = "executor-quickjs-runtime.js";
@@ -249,7 +249,7 @@ const buildExecutionSource = (code: string): string => {
     "};",
     "const __toolsEnumerationError = (path) => new Error(",
     "  (path.length === 0 ? 'tools' : 'tools.' + path.join('.')) +",
-    '    \' is a lazy proxy and cannot be enumerated. Use tools.search({ query: "..." }) to find tools, tools.search({ namespace: "<integration>", query: "" }) to list every tool in an integration, or tools.executor.coreTools.connections.list({}) to list saved connections.\',',
+    '    \' is a lazy proxy and cannot be enumerated. Use tools.search({ query: \"...\" }) to find tools, tools.search({ namespace: \"<integration>\", query: \"\" }) to list every tool in an integration, or tools.executor.coreTools.connections.list({}) to list saved connections.\',',
     ");",
     "const __makeToolsProxy = (path = []) => new Proxy(() => undefined, {",
     "  get(_target, prop) {",
@@ -508,7 +508,7 @@ const evaluateInQuickJs = async (
       evaluated.value.dispose();
 
       const stateResult = context.evalCode(
-        "(function(p){ var s = { v: void 0, e: void 0, settled: false }; var formatError = function(e){ if (e && typeof e === 'object') { var message = typeof e.message === 'string' ? e.message : ''; var stack = typeof e.stack === 'string' ? e.stack : ''; if (message && stack) { return stack.indexOf(message) === -1 ? message + '\\n' + stack : stack; } if (message) return message; if (stack) return stack; } return String(e); }; p.then(function(v){ s.v = v; s.settled = true; }, function(e){ s.e = formatError(e); s.settled = true; }); return s; })(__executor_result)",
+        "(function(p){ var s = { v: void 0, e: void 0, settled: false }; var formatError = function(e){ if (e && typeof e === 'object') { var message = typeof e.message === 'string' ? e.message : ''; var stack = typeof e.stack === 'string' ? e.stack : ''; if (message && stack) { return stack.indexOf(message) === -1 ? message + '\\\\n' + stack : stack; } if (message) return message; if (stack) return stack; } return String(e); }; p.then(function(v){ s.v = v; s.settled = true; }, function(e){ s.e = formatError(e); s.settled = true; }); return s; })(__executor_result)",
       );
       if (stateResult.error) {
         const error = context.dump(stateResult.error);
