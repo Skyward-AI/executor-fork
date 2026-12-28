@@ -66,7 +66,7 @@ index c8fad448e8797b89690a99d93490d1363851b225..d80f66f1532c29dda0a0477dc1ec9ef5
    zt as ElicitResult
  } from "../agent-tool-types-CNyE1iz_.js";
 +declare const MAX_SSE_AGE_MS = 1800000;
-+declare const MCP_POST_RESPONSE_DEADLINE_MS = 660000;
++declare const MCP_POST_RESPONSE_DEADLINE_MS = 3960000;
  export {
    type ClearableEventStore,
    type CreateMcpHandlerOptions,
@@ -109,16 +109,16 @@ index 1edcf0c8c9e67aa211ae515e7672cdf79912101e..c661da89ea510827af5bf6a374eed076
 +* at or above their sum:
 +*
 +*   DEFAULT_TIMEOUT_MS               packages/kernel/runtime-dynamic-worker/src/executor.ts
-+*                                    (5 min sandbox execution ceiling)
++*                                    (60 min sandbox execution ceiling)
 +*   BROWSER_APPROVAL_WAIT_TIMEOUT_MS packages/hosts/mcp/src/tool-server.ts
 +*                                    (PAUSED_APPROVAL_TIMEOUT_MS + 1s = 4 min 1 s)
 +*
-+* plus ~60s of margin for DO restore, storage and edge latency. 11 minutes
-+* clears 10 min 1 s. Drift is caught by
++* plus ~60s of margin for DO restore, storage and edge latency. 66 minutes
++* clears 65 min 1 s (60 min execution + 4 min 1 s approval + 60 s margin). Drift is caught by
 +* packages/hosts/cloudflare/src/mcp/agents-post-stream-loss.test.ts,
 +* which recomputes the sum from those two source files.
 +*/
-+const MCP_POST_RESPONSE_DEADLINE_MS = 11 * 60 * 1000;
++const MCP_POST_RESPONSE_DEADLINE_MS = 66 * 60 * 1000;
 +/**
 +* The JSON-RPC error response sent for a request that will never get a real
 +* answer. `reason` distinguishes the two ways we find out: `session_reset`
@@ -338,9 +338,9 @@ index 1edcf0c8c9e67aa211ae515e7672cdf79912101e..c661da89ea510827af5bf6a374eed076
 +							// The DO end of the bridge failed. Nothing still
 +							// outstanding will ever be answered.
 +							await __finishAbnormally("session_reset", { bridge: "error", error: String(_error?.message ?? _error ?? "") });
- 					}
- 					onError(error).catch(console.error);
- 				});
+ 						}
+ 						onError(error).catch(console.error);
+ 					});
 -				ws.addEventListener("close", () => {
 -					async function onClose() {
 -						clearInterval(keepAlive);
@@ -363,12 +363,12 @@ index 1edcf0c8c9e67aa211ae515e7672cdf79912101e..c661da89ea510827af5bf6a374eed076
 +								return;
 +							}
 +							await __finishAbnormally("session_reset", { bridge: "close", closeCode: closeEvent?.code ?? null, closeReason: closeEvent?.reason ?? null, wasClean: closeEvent?.wasClean ?? null });
- 					}
--					onClose().catch(console.error);
-+					onClose(event).catch(console.error);
- 				});
- 				return new Response(readable, {
- 					headers: {
+ 						}
+-						onClose().catch(console.error);
++						onClose(event).catch(console.error);
+ 					});
+ 					return new Response(readable, {
+ 						headers: {
 @@ -279,10 +459,16 @@ const createStreamingHttpHandler = (basePath, namespace, options = {}) => {
  					id: null,
  					jsonrpc: "2.0"
@@ -463,65 +463,65 @@ index 1edcf0c8c9e67aa211ae515e7672cdf79912101e..c661da89ea510827af5bf6a374eed076
 +					};
 +					keepAlive = startKeepalive(__forwardSse, encoder);
 +					ws.addEventListener("message", (event) => {
- 					try {
- 						async function onMessage(ev) {
--							const data = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
--							const message = JSON.parse(data);
--							if (message.type !== "cf_mcp_agent_event") return;
--							await writer.write(encoder.encode(message.event));
--						}
-+								const data = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
-+								const message = JSON.parse(data);
-+								if (message.type !== "cf_mcp_agent_event") return;
-+								const writePromise = __forwardSse(encoder.encode(message.event));
-+								if (message.close) {
-+									clearInterval(keepAlive);
-+									await writePromise;
-+									await writer.close();
-+									if (!__sseClosed && !request.signal.aborted) {
-+										// Storage is cleared only on this ack, which fires only
-+										// after writer.close() resolved with the client still
-+										// attached; a replayed response enqueued into a dead GET
-+										// never acks and stays replayable. `ackStreamIds` lets a
-+										// replay-complete frame confirm several replayed streams
-+										// at once; a live final response carries its `streamId`.
-+										const ackStreamIds = Array.isArray(message.ackStreamIds) ? message.ackStreamIds : message.streamId ? [message.streamId] : [];
-+										for (const ackStreamId of ackStreamIds) try {
-+											ws.send(JSON.stringify({
-+												type: "cf_mcp_delivery_ack",
-+												eventId: message.eventId,
-+												streamId: ackStreamId
-+											}));
-+										} catch {}
-+										ws?.close(1000, "SSE response delivered");
+ 						try {
+ 							async function onMessage(ev) {
+-								const data = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
+-								const message = JSON.parse(data);
+-								if (message.type !== "cf_mcp_agent_event") return;
+-								await writer.write(encoder.encode(message.event));
+-							}
++									const data = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
++									const message = JSON.parse(data);
++									if (message.type !== "cf_mcp_agent_event") return;
++									const writePromise = __forwardSse(encoder.encode(message.event));
++									if (message.close) {
++										clearInterval(keepAlive);
++										await writePromise;
++										await writer.close();
++										if (!__sseClosed && !request.signal.aborted) {
++											// Storage is cleared only on this ack, which fires only
++											// after writer.close() resolved with the client still
++											// attached; a replayed response enqueued into a dead GET
++											// never acks and stays replayable. `ackStreamIds` lets a
++											// replay-complete frame confirm several replayed streams
++											// at once; a live final response carries its `streamId`.
++											const ackStreamIds = Array.isArray(message.ackStreamIds) ? message.ackStreamIds : message.streamId ? [message.streamId] : [];
++											for (const ackStreamId of ackStreamIds) try {
++												ws.send(JSON.stringify({
++													type: "cf_mcp_delivery_ack",
++													eventId: message.eventId,
++													streamId: ackStreamId
++												}));
++											} catch {}
++											ws?.close(1000, "SSE response delivered");
++										}
 +									}
 +								}
-+							}
- 						onMessage(event).catch(console.error);
- 					} catch (e) {
- 						console.error("Error forwarding message to SSE:", e);
- 					}
--				});
--				ws.addEventListener("error", () => {
--					writer.close().catch(() => {});
--				});
--				ws.addEventListener("close", () => {
--					writer.close().catch(() => {});
--				});
-+					});
-+					ws.addEventListener("error", () => {
-+						__sseClosed = true;
-+						clearInterval(keepAlive);
-+						writer.close().catch(() => {});
-+					});
-+					ws.addEventListener("close", () => {
-+						__sseClosed = true;
-+						clearInterval(keepAlive);
-+						writer.close().catch(() => {});
-+					});
- 				return new Response(readable, {
- 					headers: {
- 						"Cache-Control": "no-cache",
+ 							onMessage(event).catch(console.error);
+ 						} catch (e) {
+ 							console.error("Error forwarding message to SSE:", e);
+ 						}
+-					});
+-					ws.addEventListener("error", () => {
+-						writer.close().catch(() => {});
+-					});
+-					ws.addEventListener("close", () => {
+-						writer.close().catch(() => {});
+-					});
++						});
++						ws.addEventListener("error", () => {
++							__sseClosed = true;
++							clearInterval(keepAlive);
++							writer.close().catch(() => {});
++						});
++						ws.addEventListener("close", () => {
++							__sseClosed = true;
++							clearInterval(keepAlive);
++							writer.close().catch(() => {});
++						});
+ 					return new Response(readable, {
+ 						headers: {
+ 							"Cache-Control": "no-cache",
 @@ -389,10 +664,16 @@ const createLegacySseHandler = (basePath, namespace, options = {}) => {
  		const url = new URL(request.url);
  		if (request.method === "GET" && basePattern.test(url)) {
