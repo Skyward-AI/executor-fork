@@ -1,3 +1,5 @@
+import { MCP_POST_RESPONSE_DEADLINE_MS } from "agents/mcp";
+
 import { PAUSED_APPROVAL_TIMEOUT_MS } from "@executor-js/host-mcp/tool-server";
 
 /** Idle timeout for MCP sessions with no paused continuations. */
@@ -27,11 +29,17 @@ const SSE_MAX_AGE_MS = 30 * 60 * 1000;
  * own execution timeout and open streams by the SSE max-age rotation, so this
  * ceiling is a structural backstop for the case where neither bound fires
  * (a wedged execution that never sends, or a stream close event workerd never
- * delivers). It sits one full SSE max-age window past the idle timeout so a
- * legitimately connected-but-quiet client stream is never cut before its
+ * delivers). A POST may legitimately stay unanswered for as long as the
+ * runtime execution timeout plus the browser-approval wait, which the patched
+ * transport bounds with MCP_POST_RESPONSE_DEADLINE_MS, so the ceiling sits one
+ * full MCP_POST_RESPONSE_DEADLINE_MS window past the idle timeout: cutting
+ * earlier would tear down the session of a legitimate 60-minute execution
+ * before the bridge answers. It is never shorter than the SSE max-age window,
+ * so a legitimately connected-but-quiet client stream is never cut before its
  * scheduled rotation.
  */
-export const MAX_RUNNING_SESSION_IDLE_MS = SESSION_TIMEOUT_MS + SSE_MAX_AGE_MS;
+export const MAX_RUNNING_SESSION_IDLE_MS =
+  SESSION_TIMEOUT_MS + Math.max(SSE_MAX_AGE_MS, MCP_POST_RESPONSE_DEADLINE_MS);
 
 export type SessionAlarmDecision =
   | { readonly kind: "idle_within_timeout" }
