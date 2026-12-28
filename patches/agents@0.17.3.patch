@@ -66,7 +66,7 @@ index c8fad448e8797b89690a99d93490d1363851b225..d80f66f1532c29dda0a0477dc1ec9ef5
    zt as ElicitResult
  } from "../agent-tool-types-CNyE1iz_.js";
 +declare const MAX_SSE_AGE_MS = 1800000;
-+declare const MCP_POST_RESPONSE_DEADLINE_MS = 660000;
++declare const MCP_POST_RESPONSE_DEADLINE_MS = 7560000;
  export {
    type ClearableEventStore,
    type CreateMcpHandlerOptions,
@@ -109,16 +109,16 @@ index 1edcf0c8c9e67aa211ae515e7672cdf79912101e..c661da89ea510827af5bf6a374eed076
 +* at or above their sum:
 +*
 +*   DEFAULT_TIMEOUT_MS               packages/kernel/runtime-dynamic-worker/src/executor.ts
-+*                                    (5 min sandbox execution ceiling)
++*                                    (120 min sandbox execution ceiling)
 +*   BROWSER_APPROVAL_WAIT_TIMEOUT_MS packages/hosts/mcp/src/tool-server.ts
 +*                                    (PAUSED_APPROVAL_TIMEOUT_MS + 1s = 4 min 1 s)
 +*
-+* plus ~60s of margin for DO restore, storage and edge latency. 11 minutes
-+* clears 10 min 1 s. Drift is caught by
++* plus ~60s of margin for DO restore, storage and edge latency. 126 minutes
++* clears 125 min 1 s (120 min execution + 4 min 1 s approval + 60 s margin). Drift is caught by
 +* packages/hosts/cloudflare/src/mcp/agents-post-stream-loss.test.ts,
 +* which recomputes the sum from those two source files.
 +*/
-+const MCP_POST_RESPONSE_DEADLINE_MS = 11 * 60 * 1000;
++const MCP_POST_RESPONSE_DEADLINE_MS = 126 * 60 * 1000;
 +/**
 +* The JSON-RPC error response sent for a request that will never get a real
 +* answer. `reason` distinguishes the two ways we find out: `session_reset`
