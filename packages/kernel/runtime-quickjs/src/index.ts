@@ -249,7 +249,7 @@ const buildExecutionSource = (code: string): string => {
     "};",
     "const __toolsEnumerationError = (path) => new Error(",
     "  (path.length === 0 ? 'tools' : 'tools.' + path.join('.')) +",
-    '    \' is a lazy proxy and cannot be enumerated. Use tools.search({ query: \"...\" }) to find tools, tools.search({ namespace: \"<integration>\", query: \"\" }) to list every tool in an integration, or tools.executor.coreTools.connections.list({}) to list saved connections.\',',
+    '    \' is a lazy proxy and cannot be enumerated. Use tools.search({ query: "..." }) to find tools, tools.search({ namespace: "<integration>", query: "" }) to list every tool in an integration, or tools.executor.coreTools.connections.list({}) to list saved connections.\'',
     ");",
     "const __makeToolsProxy = (path = []) => new Proxy(() => undefined, {",
     "  get(_target, prop) {",
@@ -508,7 +508,7 @@ const evaluateInQuickJs = async (
       evaluated.value.dispose();
 
       const stateResult = context.evalCode(
-        "(function(p){ var s = { v: void 0, e: void 0, settled: false }; var formatError = function(e){ if (e && typeof e === 'object') { var message = typeof e.message === 'string' ? e.message : ''; var stack = typeof e.stack === 'string' ? e.stack : ''; if (message && stack) { return stack.indexOf(message) === -1 ? message + '\\\\n' + stack : stack; } if (message) return message; if (stack) return stack; } return String(e); }; p.then(function(v){ s.v = v; s.settled = true; }, function(e){ s.e = formatError(e); s.settled = true; }); return s; })(__executor_result)",
+        "(function(p){ var s = { v: void 0, e: void 0, settled: false }; var formatError = function(e){ if (e && typeof e === 'object') { var message = typeof e.message === 'string' ? e.message : ''; var stack = typeof e.stack === 'string' ? e.stack : ''; if (message && stack) { return stack.indexOf(message) === -1 ? message + '\\n' + stack : stack; } if (message) return message; if (stack) return stack; } return String(e); }; p.then(function(v){ s.v = v; s.settled = true; }, function(e){ s.e = formatError(e); s.settled = true; }); return s; })(__executor_result)",
       );
       if (stateResult.error) {
         const error = context.dump(stateResult.error);
