@@ -1,0 +1,1422 @@
+diff --git a/dist/agent-tool-types-CNyE1iz_.d.ts b/dist/agent-tool-types-CNyE1iz_.d.ts
+index 571eececebd5a1eaf7f2fbf5278801c4d34728ba..010811ae74ef2d27f12f7fb2506848f1939d91d6 100644
+--- a/dist/agent-tool-types-CNyE1iz_.d.ts
++++ b/dist/agent-tool-types-CNyE1iz_.d.ts
+@@ -480,7 +480,10 @@ declare class DurableObjectEventStore implements EventStore {
+   private readonly seqByStream;
+   private readonly seqInit;
+   constructor(storage: DurableObjectStorage);
+-  storeEvent(streamId: StreamId, message: JSONRPCMessage): Promise<EventId>;
++  /** Resolves `undefined` for a message too large for DO storage's 128 KiB
++   *  per-value cap: the event is delivered live without a replay id rather
++   *  than failing the send. */
++  storeEvent(streamId: StreamId, message: JSONRPCMessage): Promise<EventId | undefined>;
+   getStreamIdForEventId(eventId: EventId): Promise<StreamId | undefined>;
+   replayEventsAfter(
+     lastEventId: EventId,
+@@ -538,6 +541,42 @@ declare abstract class McpAgent<
+    * @internal
+    */
+   private static readonly STREAM_REQS_KEY_PREFIX;
++  /**
++   * Monotonic id for THIS Durable Object incarnation, bumped once per live
++   * instance. Ledger rows are stamped with it so a row that outlived the
++   * isolate which was going to answer it is recognisable as stale.
++   *
++   * @internal
++   */
++  currentSessionEpoch(): Promise<number>;
++  /**
++   * Ledger rows stamped by an earlier incarnation: requests that nothing will
++   * ever answer. Read-only — the caller writes the client's error first.
++   *
++   * @internal
++   */
++  getStaleEpochStreamRequestIds(): Promise<
++    ReadonlyArray<{
++      readonly streamId: string;
++      readonly requestIds: RequestId[];
++      readonly epoch: number;
++      readonly currentEpoch: number;
++    }>
++  >;
++  /**
++   * Every POST stream still awaiting a response, with the incarnation that
++   * accepted it. Callers that mean "work still running" must drop rows whose
++   * `epoch` is below {@link currentSessionEpoch}.
++   *
++   * @internal
++   */
++  getOpenStreamRequestIds(): Promise<
++    ReadonlyArray<{
++      readonly streamId: string;
++      readonly requestIds: RequestId[];
++      readonly epoch: number;
++    }>
++  >;
+   /** Persist the `requestIds` for a POST stream. @internal */
+   setStreamRequestIds(streamId: string, requestIds: RequestId[]): Promise<void>;
+   /** Read the persisted `requestIds` for a POST stream. @internal */
+diff --git a/dist/mcp/index.d.ts b/dist/mcp/index.d.ts
+index c8fad448e8797b89690a99d93490d1363851b225..d80f66f1532c29dda0a0477dc1ec9ef5fd1fca47 100644
+--- a/dist/mcp/index.d.ts
++++ b/dist/mcp/index.d.ts
+@@ -29,6 +29,8 @@ import {
+   xt as MCPClientOAuthCallbackConfig,
+   zt as ElicitResult
+ } from "../agent-tool-types-CNyE1iz_.js";
++declare const MAX_SSE_AGE_MS = 1800000;
++declare const MCP_POST_RESPONSE_DEADLINE_MS = 3960000;
+ export {
+   type ClearableEventStore,
+   type CreateMcpHandlerOptions,
+@@ -41,6 +43,8 @@ export {
+   type MCPConnectionResult,
+   type MCPDiscoverResult,
+   type MCPServerOptions,
++  MAX_SSE_AGE_MS,
++  MCP_POST_RESPONSE_DEADLINE_MS,
+   MCP_SERVER_ID_MAX_LENGTH,
+   McpAgent,
+   type McpAuthContext,
+diff --git a/dist/mcp/index.js b/dist/mcp/index.js
+index 1edcf0c8c9e67aa211ae515e7672cdf79912101e..c661da89ea510827af5bf6a374eed0768462f640 100644
+--- a/dist/mcp/index.js
++++ b/dist/mcp/index.js
+@@ -28,13 +28,60 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
+ const KEEPALIVE_INTERVAL_MS = 25e3;
+ /** SSE comment frame the parser drops before any event dispatch. */
+ const KEEPALIVE_FRAME = ": keepalive\n\n";
++// Max age is a stalled-client memory backstop, not session idleness. Keep it
++// well above Executor's 5 minute session idle timeout so active clients rarely
++// rotate.
++const MAX_SSE_AGE_MS = 30 * 60 * 1000;
++/**
++* JSON-RPC error code for "the isolate that was running this call is gone".
++* In the implementation-defined server range (-32000..-32099) and deliberately
++* NOT the -32001 the worker already uses for session/transport failures, so a
++* client can tell "the call you are waiting on died mid-flight, re-run it" from
++* "this session id is dead, reconnect".
++*/
++const SESSION_RESET_ERROR_CODE = -32010;
++const SESSION_RESET_ERROR_MESSAGE = "Execution lost: the session was reset before it produced a result. Re-run the call.";
++/**
++* How long the POST bridge waits for the Durable Object to answer a JSON-RPC
++* request before answering for it.
++*
++* This file is a vendored dist and cannot import the two constants that
++* actually bound how long an answer may legitimately take, so this MUST be kept
++* at or above their sum:
++*
++*   DEFAULT_TIMEOUT_MS               packages/kernel/runtime-dynamic-worker/src/executor.ts
++*                                    (60 min sandbox execution ceiling)
++*   BROWSER_APPROVAL_WAIT_TIMEOUT_MS packages/hosts/mcp/src/tool-server.ts
++*                                    (PAUSED_APPROVAL_TIMEOUT_MS + 1s = 4 min 1 s)
++*
++* plus ~60s of margin for DO restore, storage and edge latency. 66 minutes
++* clears 65 min 1 s (60 min execution + 4 min 1 s approval + 60 s margin). Drift is caught by
++* packages/hosts/cloudflare/src/mcp/agents-post-stream-loss.test.ts,
++* which recomputes the sum from those two source files.
++*/
++const MCP_POST_RESPONSE_DEADLINE_MS = 66 * 60 * 1000;
++/**
++* The JSON-RPC error response sent for a request that will never get a real
++* answer. `reason` distinguishes the two ways we find out: `session_reset`
++* (the DO end of the bridge went away, or a ledger row outlived its
++* incarnation) and `response_deadline` (nothing came back in time).
++*/
++const sessionResetErrorResponse = (id, reason) => ({
++	error: {
++		code: SESSION_RESET_ERROR_CODE,
++		data: { reason },
++		message: SESSION_RESET_ERROR_MESSAGE
++	},
++	id,
++	jsonrpc: "2.0"
++});
+ /**
+ * Start an SSE keepalive on `writer`. Returns a `clearInterval` handle
+ * that the stream cleanup must invoke when the stream closes.
+ */
+-function startKeepalive(writer, encoder) {
++function startKeepalive(writeFrame, encoder) {
+ 	const handle = setInterval(() => {
+-		writer.write(encoder.encode(KEEPALIVE_FRAME)).catch(() => clearInterval(handle));
++		writeFrame(encoder.encode(KEEPALIVE_FRAME));
+ 	}, KEEPALIVE_INTERVAL_MS);
+ 	return handle;
+ }
+@@ -180,10 +227,30 @@ const createStreamingHttpHandler = (basePath, namespace, options = {}) => {
+ 					});
+ 					return new Response(body, { status: 404 });
+ 				}
+-				const { readable, writable } = new TransformStream();
+-				const writer = writable.getWriter();
+-				const encoder = new TextEncoder();
+-				const existingHeaders = {};
++					const { readable, writable } = new TransformStream();
++					const writer = writable.getWriter();
++					const encoder = new TextEncoder();
++					const MAX_PENDING_SSE_BYTES = 8 * 1024 * 1024;
++					let __pendingBytes = 0;
++					let __writeChain = Promise.resolve();
++					let __sseClosed = false;
++					let keepAlive;
++					let __responseDeadline;
++					/**
++					 * JSON-RPC ids this POST still owes the client a response for.
++					 * Entries are removed as the DO reports responses (the
++					 * `respondedIds` field writeSSEEvent puts on the envelope).
++					 *
++					 * A non-empty set when the bridge finishes abnormally is exactly
++					 * the "lost execution" case: the client already holds a 200 with
++					 * an open SSE body, so a silently ended stream leaves it waiting
++					 * forever. Keyed by type+value because JSON-RPC ids may be
++					 * strings or numbers and 1 must not match "1".
++					 */
++					const __outstanding = new Map();
++					const __idKey = (id) => `${typeof id}:${String(id)}`;
++					let __finished = false;
++					const existingHeaders = {};
+ 				request.headers.forEach((value, key) => {
+ 					existingHeaders[key] = value;
+ 				});
+@@ -206,47 +273,160 @@ const createStreamingHttpHandler = (basePath, namespace, options = {}) => {
+ 						jsonrpc: "2.0"
+ 					});
+ 					return new Response(body, { status: 500 });
+-				}
+-				ws.accept();
+-				if (messages.every((msg) => isJSONRPCNotification(msg) || isJSONRPCResultResponse(msg))) {
+-					ws.close();
+-					return new Response(null, {
++					}
++					ws.accept();
++					const __closeSse = () => {
++						if (__sseClosed) return;
++						__sseClosed = true;
++						__finished = true;
++						try {
++							clearInterval(keepAlive);
++							clearTimeout(__responseDeadline);
++						} catch {}
++						try {
++							ws.close(1013, "SSE client not draining");
++						} catch {}
++						writer.abort(new Error("SSE client not draining")).catch(() => {});
++					};
++					const __markSseClientClosed = () => {
++						if (__sseClosed) return;
++						__sseClosed = true;
++						__finished = true;
++						try {
++							clearInterval(keepAlive);
++							clearTimeout(__responseDeadline);
++						} catch {}
++						writer.abort(new Error("SSE client disconnected")).catch(() => {});
++					};
++					writer.closed?.catch(() => {
++						__markSseClientClosed();
++					});
++					request.signal.addEventListener("abort", __closeSse, { once: true });
++					const __forwardSse = (frame) => {
++						if (__sseClosed) return __writeChain;
++						if (__pendingBytes + frame.byteLength > MAX_PENDING_SSE_BYTES) {
++							__closeSse();
++							return Promise.resolve();
++						}
++						__pendingBytes += frame.byteLength;
++						__writeChain = __writeChain.then(() => writer.write(frame)).catch(() => {
++							__closeSse();
++						}).finally(() => {
++							__pendingBytes -= frame.byteLength;
++						});
++						return __writeChain;
++					};
++					keepAlive = startKeepalive(__forwardSse, encoder);
++					if (messages.every((msg) => isJSONRPCNotification(msg) || isJSONRPCResultResponse(msg))) {
++						clearInterval(keepAlive);
++						ws.close();
++						return new Response(null, {
+ 						headers: corsHeaders(request, options.corsOptions),
+ 						status: 202
+-					});
+-				}
+-				const keepAlive = startKeepalive(writer, encoder);
+-				ws.addEventListener("message", (event) => {
++						});
++					}
++					for (const msg of messages) if (isJSONRPCRequest(msg)) __outstanding.set(__idKey(msg.id), msg.id);
++					/**
++					 * End the response stream when it will not end on its own, and
++					 * answer whatever is still outstanding first.
++					 *
++					 * The Durable Object can be reset out from under an in-flight
++					 * execute (isolate memory/CPU limit, storage timeout, deploy). The
++					 * front worker has already returned HTTP 200 with an SSE body, so
++					 * before this the WS close simply closed the writer and the client
++					 * saw a cleanly terminated stream carrying no JSON-RPC response —
++					 * indistinguishable from "still working" until its own timeout.
++					 *
++					 * The happy path is byte-identical: every id has been reported
++					 * responded by then, so the set is empty and nothing is written.
++					 */
++					const __finishAbnormally = async (reason, detail = {}) => {
++						if (__finished) return;
++						__finished = true;
++						clearTimeout(__responseDeadline);
++						clearInterval(keepAlive);
++						if (__outstanding.size > 0) {
++							console.warn(JSON.stringify({
++								event: "mcp_post_stream_lost",
++								outstandingCount: __outstanding.size,
++								reason,
++								sessionId,
++								...detail
++							}));
++							for (const id of __outstanding.values()) __forwardSse(encoder.encode(`event: message\ndata: ${JSON.stringify(sessionResetErrorResponse(id, reason))}\n\n`));
++							__outstanding.clear();
++						}
++						const pending = __writeChain;
++						__sseClosed = true;
++						await pending.catch(() => {});
++						await writer.close().catch(() => {});
++					};
++					__responseDeadline = setTimeout(() => {
++						__finishAbnormally("response_deadline").catch(console.error);
++					}, MCP_POST_RESPONSE_DEADLINE_MS);
++					ws.addEventListener("message", (event) => {
+ 					async function onMessage(event) {
+ 						try {
+-							const data = typeof event.data === "string" ? event.data : new TextDecoder().decode(event.data);
+-							const message = JSON.parse(data);
+-							if (message.type !== "cf_mcp_agent_event") return;
+-							await writer.write(encoder.encode(message.event));
+-							if (message.close) {
+-								clearInterval(keepAlive);
+-								ws?.close();
+-								await writer.close().catch(() => {});
+-							}
++								const data = typeof event.data === "string" ? event.data : new TextDecoder().decode(event.data);
++								const message = JSON.parse(data);
++								if (message.type !== "cf_mcp_agent_event") return;
++								if (Array.isArray(message.respondedIds)) for (const respondedId of message.respondedIds) __outstanding.delete(__idKey(respondedId));
++								const writePromise = __forwardSse(encoder.encode(message.event));
++								if (message.close) {
++									__finished = true;
++									clearTimeout(__responseDeadline);
++									clearInterval(keepAlive);
++									await writePromise;
++									await writer.close();
++									if (!__sseClosed && !request.signal.aborted) {
++										// workerd resolves writer.close() even when the client
++										// canceled the POST response body, and request.signal does
++										// not reliably fire for that cancellation, so a successful
++										// close is NOT proof of delivery. Never ack POST-stream
++										// deliveries: the DO keeps each response persisted for its
++										// own Last-Event-ID recovery or an explicitly cursorless
++										// fresh GET. A client that DID receive the result closes the
++										// POST body reader without recovery, so the worst case of
++										// this at-least-once choice is a duplicate on that fresh-GET
++										// fallback, never a response injected into another cursor's
++										// recovery stream.
++										ws?.close(1000, "SSE response delivered");
++									}
++								}
+ 						} catch (error) {
+ 							console.error("Error forwarding message to SSE:", error);
+ 						}
+ 					}
+ 					onMessage(event).catch(console.error);
+ 				});
+-				ws.addEventListener("error", (error) => {
+-					async function onError(_error) {
+-						clearInterval(keepAlive);
+-						await writer.close().catch(() => {});
++					ws.addEventListener("error", (error) => {
++						async function onError(_error) {
++							// The DO end of the bridge failed. Nothing still
++							// outstanding will ever be answered.
++							await __finishAbnormally("session_reset", { bridge: "error", error: String(_error?.message ?? _error ?? "") });
+ 						}
+ 						onError(error).catch(console.error);
+ 					});
+-				ws.addEventListener("close", () => {
+-					async function onClose() {
+-						clearInterval(keepAlive);
+-						await writer.close().catch(() => {});
++					ws.addEventListener("close", (event) => {
++						async function onClose(closeEvent) {
++							// 1000/"SSE response delivered" is this bridge's OWN
++							// happy-path close coming back round. Every other code —
++							// including no code at all, which is what a reset Durable
++							// Object produces — means the far end went away, so
++							// anything unanswered gets a session_reset error. The
++							// outstanding set makes this safe either way: after a
++							// normal delivery it is empty and nothing is written.
++							if (closeEvent?.code === 1000 && closeEvent?.reason === "SSE response delivered") {
++								__finished = true;
++								clearTimeout(__responseDeadline);
++								__sseClosed = true;
++								clearInterval(keepAlive);
++								await writer.close().catch(() => {});
++								return;
++							}
++							await __finishAbnormally("session_reset", { bridge: "close", closeCode: closeEvent?.code ?? null, closeReason: closeEvent?.reason ?? null, wasClean: closeEvent?.wasClean ?? null });
+ 						}
+-						onClose().catch(console.error);
++						onClose(event).catch(console.error);
+ 					});
+ 					return new Response(readable, {
+ 						headers: {
+@@ -279,10 +459,16 @@ const createStreamingHttpHandler = (basePath, namespace, options = {}) => {
+ 					id: null,
+ 					jsonrpc: "2.0"
+ 				}), { status: 400 });
+-				const { readable, writable } = new TransformStream();
+-				const writer = writable.getWriter();
+-				const encoder = new TextEncoder();
+-				const agent = await getAgentByName(namespace, `streamable-http:${sessionId}`, {
++					const { readable, writable } = new TransformStream();
++					const writer = writable.getWriter();
++					const encoder = new TextEncoder();
++					const __openedAt = Date.now();
++					const MAX_PENDING_SSE_BYTES = 8 * 1024 * 1024;
++					let __pendingBytes = 0;
++					let __writeChain = Promise.resolve();
++					let __sseClosed = false;
++					let keepAlive;
++					const agent = await getAgentByName(namespace, `streamable-http:${sessionId}`, {
+ 					props: ctx.props,
+ 					jurisdiction: options.jurisdiction
+ 				});
+@@ -306,27 +492,116 @@ const createStreamingHttpHandler = (basePath, namespace, options = {}) => {
+ 				if (!ws) {
+ 					await writer.close();
+ 					return new Response("Failed to establish WS to DO", { status: 500 });
+-				}
+-				ws.accept();
+-				ws.addEventListener("message", (event) => {
++					}
++					ws.accept();
++					const __abortSse = () => {
++						if (__sseClosed) return;
++						__sseClosed = true;
++						try {
++							clearInterval(keepAlive);
++						} catch {}
++						try {
++							ws.close(1013, "SSE client not draining");
++						} catch {}
++						writer.abort(new Error("SSE client not draining")).catch(() => {});
++					};
++					writer.closed?.catch(() => {
++						__abortSse();
++					});
++					request.signal.addEventListener("abort", __abortSse, { once: true });
++					const __closeSseGracefully = () => {
++						if (__sseClosed) return __writeChain;
++						__sseClosed = true;
++						try {
++							clearInterval(keepAlive);
++						} catch {}
++						try {
++							const finalFrame = encoder.encode(": max-age rotation, reconnect\n\n");
++							__writeChain = __writeChain.then(() => writer.write(finalFrame)).catch(() => {}).then(() => writer.close()).catch(() => {
++								writer.abort().catch(() => {});
++							});
++						} catch {
++							__writeChain = writer.close().catch(() => {
++								writer.abort().catch(() => {});
++							});
++						}
++						try {
++							ws.close(1000, "sse_max_age_rotation");
++						} catch {}
++						return __writeChain;
++					};
++					const __forwardSse = (frame) => {
++						if (__sseClosed) return __writeChain;
++						const ageMs = Date.now() - __openedAt;
++						if (ageMs > MAX_SSE_AGE_MS) {
++							console.log(JSON.stringify({
++								event: "sse_max_age_close",
++								sessionId,
++								variant: "streamable-get",
++								ageMs,
++								pendingBytes: __pendingBytes
++							}));
++							__closeSseGracefully();
++							return Promise.resolve();
++						}
++						if (__pendingBytes + frame.byteLength > MAX_PENDING_SSE_BYTES) {
++							__abortSse();
++							return Promise.resolve();
++						}
++						__pendingBytes += frame.byteLength;
++						__writeChain = __writeChain.then(() => writer.write(frame)).catch(() => {
++							__abortSse();
++						}).finally(() => {
++							__pendingBytes -= frame.byteLength;
++						});
++						return __writeChain;
++					};
++					keepAlive = startKeepalive(__forwardSse, encoder);
++					ws.addEventListener("message", (event) => {
+ 						try {
+ 							async function onMessage(ev) {
+-								const data = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
+-								const message = JSON.parse(data);
+-								if (message.type !== "cf_mcp_agent_event") return;
+-								await writer.write(encoder.encode(message.event));
+-							}
++									const data = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
++									const message = JSON.parse(data);
++									if (message.type !== "cf_mcp_agent_event") return;
++									const writePromise = __forwardSse(encoder.encode(message.event));
++									if (message.close) {
++										clearInterval(keepAlive);
++										await writePromise;
++										await writer.close();
++										if (!__sseClosed && !request.signal.aborted) {
++											// Storage is cleared only on this ack, which fires only
++											// after writer.close() resolved with the client still
++											// attached; a replayed response enqueued into a dead GET
++											// never acks and stays replayable. `ackStreamIds` lets a
++											// replay-complete frame confirm several replayed streams
++											// at once; a live final response carries its `streamId`.
++											const ackStreamIds = Array.isArray(message.ackStreamIds) ? message.ackStreamIds : message.streamId ? [message.streamId] : [];
++											for (const ackStreamId of ackStreamIds) try {
++												ws.send(JSON.stringify({
++													type: "cf_mcp_delivery_ack",
++													eventId: message.eventId,
++													streamId: ackStreamId
++												}));
++											} catch {}
++											ws?.close(1000, "SSE response delivered");
++										}
++									}
++								}
+ 							onMessage(event).catch(console.error);
+ 						} catch (e) {
+ 							console.error("Error forwarding message to SSE:", e);
+ 						}
+-					});
+-					ws.addEventListener("error", () => {
+-						writer.close().catch(() => {});
+-					});
+-					ws.addEventListener("close", () => {
+-						writer.close().catch(() => {});
+-					});
++						});
++						ws.addEventListener("error", () => {
++							__sseClosed = true;
++							clearInterval(keepAlive);
++							writer.close().catch(() => {});
++						});
++						ws.addEventListener("close", () => {
++							__sseClosed = true;
++							clearInterval(keepAlive);
++							writer.close().catch(() => {});
++						});
+ 					return new Response(readable, {
+ 						headers: {
+ 							"Cache-Control": "no-cache",
+@@ -389,10 +664,16 @@ const createLegacySseHandler = (basePath, namespace, options = {}) => {
+ 		const url = new URL(request.url);
+ 		if (request.method === "GET" && basePattern.test(url)) {
+ 			const sessionId = url.searchParams.get("sessionId") || namespace.newUniqueId().toString();
+-			const { readable, writable } = new TransformStream();
+-			const writer = writable.getWriter();
+-			const encoder = new TextEncoder();
+-			const endpointUrl = new URL(request.url);
++				const { readable, writable } = new TransformStream();
++				const writer = writable.getWriter();
++				const encoder = new TextEncoder();
++				const __openedAt = Date.now();
++				const MAX_PENDING_SSE_BYTES = 8 * 1024 * 1024;
++				let __pendingBytes = 0;
++				let __writeChain = Promise.resolve();
++				let __sseClosed = false;
++				let keepAlive;
++				const endpointUrl = new URL(request.url);
+ 			endpointUrl.pathname = encodeURI(`${basePath}/message`);
+ 			endpointUrl.searchParams.set("sessionId", sessionId);
+ 			const endpointMessage = `event: endpoint\ndata: ${endpointUrl.pathname + endpointUrl.search + endpointUrl.hash}\n\n`;
+@@ -414,35 +695,94 @@ const createLegacySseHandler = (basePath, namespace, options = {}) => {
+ 				console.error("Failed to establish WebSocket connection");
+ 				await writer.close();
+ 				return new Response("Failed to establish WebSocket connection", { status: 500 });
+-			}
+-			ws.accept();
+-			ws.addEventListener("message", (event) => {
++				}
++				ws.accept();
++				const __abortSse = () => {
++					__sseClosed = true;
++					try {
++						clearInterval(keepAlive);
++					} catch {}
++					try {
++						ws.close(1013, "SSE client not draining");
++					} catch {}
++					writer.abort(new Error("SSE client not draining")).catch(() => {});
++				};
++				const __closeSseGracefully = () => {
++					__sseClosed = true;
++					try {
++						clearInterval(keepAlive);
++					} catch {}
++					try {
++						const finalFrame = encoder.encode(": max-age rotation, reconnect\n\n");
++						__writeChain = __writeChain.then(() => writer.write(finalFrame)).catch(() => {}).then(() => writer.close()).catch(() => {
++							writer.abort().catch(() => {});
++						});
++					} catch {
++						__writeChain = writer.close().catch(() => {
++							writer.abort().catch(() => {});
++						});
++					}
++					try {
++						ws.close(1000, "sse_max_age_rotation");
++					} catch {}
++					return __writeChain;
++				};
++				const __forwardSse = (frame) => {
++					if (__sseClosed) return __writeChain;
++					const ageMs = Date.now() - __openedAt;
++					if (ageMs > MAX_SSE_AGE_MS) {
++						console.log(JSON.stringify({
++							event: "sse_max_age_close",
++							sessionId,
++							variant: "legacy-sse",
++							ageMs,
++							pendingBytes: __pendingBytes
++						}));
++						__closeSseGracefully();
++						return Promise.resolve();
++					}
++					if (__pendingBytes + frame.byteLength > MAX_PENDING_SSE_BYTES) {
++						__abortSse();
++						return Promise.resolve();
++					}
++					__pendingBytes += frame.byteLength;
++					__writeChain = __writeChain.then(() => writer.write(frame)).catch(() => {}).finally(() => {
++						__pendingBytes -= frame.byteLength;
++					});
++					return __writeChain;
++				};
++				keepAlive = startKeepalive(__forwardSse, encoder);
++				ws.addEventListener("message", (event) => {
+ 				async function onMessage(event) {
+ 					try {
+ 						const message = JSON.parse(event.data);
+-						const result = JSONRPCMessageSchema.safeParse(message);
+-						if (!result.success) return;
+-						const messageText = `event: message\ndata: ${JSON.stringify(result.data)}\n\n`;
+-						await writer.write(encoder.encode(messageText));
+-					} catch (error) {
++							const result = JSONRPCMessageSchema.safeParse(message);
++							if (!result.success) return;
++							const messageText = `event: message\ndata: ${JSON.stringify(result.data)}\n\n`;
++							__forwardSse(encoder.encode(messageText));
++						} catch (error) {
+ 						console.error("Error forwarding message to SSE:", error);
+ 					}
+ 				}
+ 				onMessage(event).catch(console.error);
+ 			});
+-			ws.addEventListener("error", (error) => {
+-				async function onError(_error) {
+-					try {
+-						await writer.close();
+-					} catch (_e) {}
++				ws.addEventListener("error", (error) => {
++					async function onError(_error) {
++						try {
++							__sseClosed = true;
++							clearInterval(keepAlive);
++							await writer.close();
++						} catch (_e) {}
+ 				}
+ 				onError(error).catch(console.error);
+ 			});
+-			ws.addEventListener("close", () => {
+-				async function onClose() {
+-					try {
+-						await writer.close();
+-					} catch (error) {
++				ws.addEventListener("close", () => {
++					async function onClose() {
++						try {
++							__sseClosed = true;
++							clearInterval(keepAlive);
++							await writer.close();
++						} catch (error) {
+ 						console.error("Error closing SSE connection:", error);
+ 					}
+ 				}
+@@ -586,6 +926,8 @@ var StreamableHTTPServerTransport = class {
+ 	constructor(options) {
+ 		this._started = false;
+ 		this._streamResponseIds = /* @__PURE__ */ new Map();
++		this._replayInFlight = /* @__PURE__ */ new Map();
++		this._sweptStaleStreams = /* @__PURE__ */ new Set();
+ 		const { agent } = getCurrentAgent();
+ 		if (!agent) throw new Error("McpAgent was not found in Transport constructor");
+ 		this._agent = agent;
+@@ -627,23 +969,146 @@ var StreamableHTTPServerTransport = class {
+ 			const resumedStreamId = await this._eventStore.getStreamIdForEventId?.(lastEventId);
+ 			if (resumedStreamId) {
+ 				const resumeState = { streamId: resumedStreamId };
+-				if (resumedStreamId === STANDALONE_STREAM_ID) resumeState._standaloneSse = true;
+-				else {
++				if (resumedStreamId === STANDALONE_STREAM_ID) {
++					resumeState._standaloneSse = true;
++					resumeState._attachedAt = Date.now();
++				} else {
+ 					const persistedReqs = await agent.getStreamRequestIds(resumedStreamId);
+ 					if (persistedReqs && persistedReqs.length > 0) resumeState.requestIds = persistedReqs;
+ 				}
+-				this.supersedePriorStreamConnections(agent, connection.id, resumedStreamId);
++				// A POST stream has a single owner, so resuming it takes the
++				// stream over from any prior connection. The standalone stream
++				// id is shared by EVERY listener the client holds, so it must
++				// never be superseded: with two listeners (mcp-remote holds
++				// two), each eviction triggers the SDK's reconnect, which
++				// evicts the other listener, which reconnects — a permanent
++				// mutual-eviction storm. Standalone resumes attach alongside.
++				if (resumedStreamId !== STANDALONE_STREAM_ID) this.supersedePriorStreamConnections(agent, connection.id, resumedStreamId);
+ 				connection.setState(resumeState);
+-				await this.replayEvents(lastEventId);
++				const ackStreamIds = [];
++				const replayedResponse = await this.replayEvents(lastEventId);
++				if (resumedStreamId !== STANDALONE_STREAM_ID && replayedResponse) ackStreamIds.push(resumedStreamId);
++				// Nothing to replay on a POST stream means one of two things: the
++				// work is still running in THIS incarnation, in which case the
++				// stream must stay attached so the response routes here, or the
++				// incarnation that owned it is gone and no response will ever
++				// exist. Only the second is swept, and only for the stream this
++				// cursor names. Before this, that case fell through with no close
++				// frame and the recovery GET hung open on keepalives.
++				if (resumedStreamId !== STANDALONE_STREAM_ID && !replayedResponse && (await this.failStaleEpochRequests(agent, connection, resumedStreamId)).length > 0) ackStreamIds.push(resumedStreamId);
++				// Last-Event-ID identifies one disconnected stream. Keep replay
++				// scoped to that stream: mixing another POST's response into this
++				// recovery stream can make a client stop reconnecting before the
++				// response it is actually waiting for arrives.
++				// Storage is NOT cleared here: replayed events are only enqueued
++				// on the WS bridge, and workerd cannot tell a dead client from a
++				// live one at write time. The close frame below makes the bridge
++				// drain the writes, close the HTTP response, and send one
++				// cf_mcp_delivery_ack per replayed stream only if the client was
++				// still attached; McpAgent.onMessage clears storage on that ack.
++				// A dead recovery GET therefore leaves everything replayable.
++				if (ackStreamIds.length > 0) this.sendReplayComplete(connection, ackStreamIds);
+ 				return;
+ 			}
+ 		}
+-		this.supersedePriorStreamConnections(agent, connection.id, STANDALONE_STREAM_ID);
++		// A fresh listener attaches ALONGSIDE any existing ones — see the
++		// supersede note in the resume branch above for why evicting the
++		// incumbent (latest-listener-wins) storms with multi-listener
++		// clients. Dead listeners are reaped by bridge keepalive write
++		// failures and max-age rotation, and sendStandalone routes to the
++		// newest attachment.
+ 		const standaloneState = {
+ 			streamId: STANDALONE_STREAM_ID,
+-			_standaloneSse: true
++			_standaloneSse: true,
++			_attachedAt: Date.now()
+ 		};
+ 		connection.setState(standaloneState);
++		const replayedStreamIds = await this.replayUndeliveredResponsesOnFreshGet(agent, connection);
++		// The standalone stream is also where orphans go. A POST stranded by a
++		// reset may have no client left holding its cursor (its own recovery GET
++		// never came), so every stale-epoch id is answered here instead. Both
++		// sweeps delete the row, so an id is answered at most once.
++		const staleStreamIds = await this.failStaleEpochRequests(agent, connection);
++		// A GET without Last-Event-ID has no identified stream to preserve, so
++		// retain the existing fallback that drains completed POST responses.
++		// Same delivery-confirmed clearing as the resume branch above. When
++		// nothing was replayed or swept no close frame is sent and this stays
++		// the session's long-lived standalone listener.
++		if (replayedStreamIds.length > 0 || staleStreamIds.length > 0) this.sendReplayComplete(connection, [...replayedStreamIds, ...staleStreamIds]);
++	}
++	/**
++	* Ask the Worker bridge to flush everything queued on `connection`,
++	* close the client-facing SSE response, and, only if the writer close
++	* completed with the client still attached, echo one
++	* `cf_mcp_delivery_ack` per stream id in `ackStreamIds`. The event
++	* payload is an SSE comment so client parsers drop it.
++	*/
++	sendReplayComplete(connection, ackStreamIds) {
++		return connection.send(JSON.stringify({
++			type: "cf_mcp_agent_event",
++			event: ": replay-complete\n\n",
++			ackStreamIds,
++			close: true
++		}));
++	}
++	/**
++	* Answer every request left stranded by a PREVIOUS Durable Object
++	* incarnation, and retire its ledger row.
++	*
++	* A `__mcp_stream_reqs__:<streamId>` row exists only while a POST's requests
++	* are unanswered — writing the final response deletes it. Each row is stamped
++	* with the epoch of the incarnation that accepted the request, so a row whose
++	* epoch is older than the running one is proof that the isolate which was
++	* going to produce that response no longer exists (memory/CPU limit, storage
++	* timeout, deploy). No code path will ever answer it.
++	*
++	* Same-epoch rows are deliberately left alone: a browser-approval pause
++	* legitimately holds a row open for minutes inside one incarnation, and that
++	* work is still live.
++	*
++	* `onlyStreamId` scopes the sweep to the stream a Last-Event-ID cursor
++	* identifies, so a recovery GET is never handed an unrelated request's error
++	* (see the replay-scoping note in handleGetRequest).
++	*
++	* Returns the stream ids it swept, so the caller can send the close frame
++	* that makes the client's recovery GET end instead of hanging on keepalives.
++	*/
++	async failStaleEpochRequests(agent, connection, onlyStreamId) {
++		if (typeof agent.getStaleEpochStreamRequestIds !== "function") return [];
++		const stale = await agent.getStaleEpochStreamRequestIds();
++		const sweptStreamIds = [];
++		for (const row of stale) {
++			if (onlyStreamId !== void 0 && row.streamId !== onlyStreamId) continue;
++			// Claimed synchronously, before the first await below: a client may
++			// hold two listeners (mcp-remote does), so two GETs can read the same
++			// rows and interleave at the delete. Without this the client would
++			// receive the same error response twice for one request id.
++			if (this._sweptStaleStreams.has(row.streamId)) continue;
++			this._sweptStaleStreams.add(row.streamId);
++			console.warn(JSON.stringify({
++				event: "mcp_stale_epoch_requests_failed",
++				currentEpoch: row.currentEpoch,
++				requestIds: row.requestIds,
++				rowEpoch: row.epoch,
++				streamId: row.streamId
++			}));
++			for (const requestId of row.requestIds) try {
++				// No event id on purpose: this error belongs to a stream whose
++				// event log is not this connection's cursor space, and it must
++				// not be replayed to a later reconnect as that stream's history.
++				this.writeSSEEvent(connection, sessionResetErrorResponse(requestId, "session_reset"));
++			} catch (error) {
++				this.onerror?.(error);
++			}
++			// Dropped now rather than on the delivery ack (unlike a replayed
++			// response, which is idempotent and worth retrying): a surviving row
++			// would be re-swept and re-errored on every later GET. A client that
++			// missed this write gets the same answer from the POST bridge's own
++			// close/deadline synthesis.
++			await agent.deleteStreamRequestIds(row.streamId);
++			sweptStreamIds.push(row.streamId);
++		}
++		return sweptStreamIds;
+ 	}
+ 	/**
+ 	* Close any connection (other than `selfId`) currently bound to
+@@ -651,6 +1116,9 @@ var StreamableHTTPServerTransport = class {
+ 	* Closing rather than mutating sibling state mirrors how the SDK's
+ 	* single `_streamMapping` entry gives last-writer-wins for free, and
+ 	* keeps `send()` from routing to a stale bridge.
++	*
++	* Only ever called for single-owner POST streams. The shared
++	* STANDALONE_STREAM_ID must not go through here — see handleGetRequest.
+ 	*/
+ 	supersedePriorStreamConnections(agent, selfId, streamId) {
+ 		for (const other of agent.getConnections()) {
+@@ -664,12 +1132,14 @@ var StreamableHTTPServerTransport = class {
+ 	* Only used when resumability is enabled
+ 	*/
+ 	async replayEvents(lastEventId) {
+-		if (!this._eventStore) return;
++		if (!this._eventStore) return false;
+ 		const { connection } = getCurrentAgent();
+ 		if (!connection) throw new Error("Connection was not available in replayEvents");
++		let replayedResponse = false;
+ 		try {
+ 			await this._eventStore?.replayEventsAfter(lastEventId, { send: async (eventId, message) => {
+ 				try {
++					if (isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message)) replayedResponse = true;
+ 					this.writeSSEEvent(connection, message, eventId);
+ 				} catch (error) {
+ 					this.onerror?.(error);
+@@ -678,6 +1148,45 @@ var StreamableHTTPServerTransport = class {
+ 		} catch (error) {
+ 			this.onerror?.(error);
+ 		}
++		return replayedResponse;
++	}
++	/**
++	* For a fresh GET without Last-Event-ID, enqueue every undelivered
++	* stream's events on `connection` and return the stream ids whose
++	* replay included a response. A cursor-bearing GET never calls this:
++	* MCP requires that replay to stay on the stream the cursor identifies.
++	* Deliberately does NOT clear storage: the caller sends a replay-complete
++	* close frame and the bridge acks each stream only after the client-facing
++	* writer drained and closed with the client still attached.
++	*/
++	async replayUndeliveredResponsesOnFreshGet(agent, connection) {
++		const replayedStreamIds = [];
++		if (!this._eventStore?.replayEventsForStream) return replayedStreamIds;
++		const liveConnectionIds = new Set(Array.from(agent.getConnections(), (conn) => conn.id));
++		const streamIds = await agent.getUndeliveredStreamIds();
++		for (const streamId of streamIds) {
++			// Listeners now attach alongside each other, so two fresh GETs can
++			// arrive within milliseconds (a multi-listener client starting up)
++			// and both see the same undelivered markers. Without this guard
++			// each would replay the same response and the client would receive
++			// it twice. First live replayer wins; if it dies before its ack,
++			// its id drops out of getConnections() and a later GET replays the
++			// stream again — the at-least-once contract is preserved.
++			const replayingConnectionId = this._replayInFlight.get(streamId);
++			if (replayingConnectionId !== void 0 && replayingConnectionId !== connection.id && liveConnectionIds.has(replayingConnectionId)) continue;
++			this._replayInFlight.set(streamId, connection.id);
++			let replayedResponse = false;
++			await this._eventStore.replayEventsForStream(streamId, { send: async (eventId, message) => {
++				try {
++					if (isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message)) replayedResponse = true;
++					this.writeSSEEvent(connection, message, eventId);
++				} catch (error) {
++					this.onerror?.(error);
++				}
++			} });
++			if (replayedResponse) replayedStreamIds.push(streamId);
++		}
++		return replayedStreamIds;
+ 	}
+ 	/**
+ 	* Writes an event to the SSE stream with proper formatting
+@@ -689,10 +1198,69 @@ var StreamableHTTPServerTransport = class {
+ 		return connection.send(JSON.stringify({
+ 			type: "cf_mcp_agent_event",
+ 			event: eventData,
++			eventId,
++			streamId: eventId ? eventId.slice(0, eventId.lastIndexOf(":")) : void 0,
++			// Lets the POST bridge retire the request ids it is holding without
++			// re-parsing the SSE frame it is forwarding. An id still outstanding
++			// when that bridge's WS dies is what it synthesizes an error for.
++			respondedIds: isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message) ? [message.id] : void 0,
+ 			close
+ 		}));
+ 	}
+ 	/**
++	* Persist and write the priming SSE event for a freshly opened POST
++	* stream. The stored message is a benign JSON-RPC notification so that
++	* if a plain recovery GET ever replays this stream via
++	* {@link writeSSEEvent} (which forces `event: message`), a compliant
++	* client parses and ignores it rather than erroring. The live priming
++	* frame, however, uses a non-`message` SSE event type so the SDK
++	* records the id (setting hasPrimingEvent / lastEventId) WITHOUT
++	* dispatching it as a JSON-RPC message: its SSE loop skips any event
++	* whose type is not `message`. A data line is required because the
++	* SDK's SSE parser drops events with empty data before recording the
++	* id, so an id-only frame would not prime.
++	*/
++	async emitPrimingEvent(agent, connection, streamId) {
++		if (!this._eventStore) return;
++		const primingMessage = {
++			jsonrpc: "2.0",
++			method: "notifications/message",
++			params: {
++				level: "debug",
++				data: "mcp-stream-priming"
++			}
++		};
++		let eventId;
++		try {
++			eventId = await this._eventStore.storeEvent(streamId, primingMessage);
++		} catch (error) {
++			this.onerror?.(error);
++			return;
++		}
++		if (!eventId) return;
++		try {
++			this.writePrimingSSEEvent(connection, primingMessage, eventId);
++		} catch (error) {
++			this.onerror?.(error);
++		}
++	}
++	/**
++	* Write a priming SSE frame: `event: mcp-priming`, an `id:` carrying a
++	* real replayable event-store id, and a data line the SDK ignores
++	* because the event type is not `message`. Never sets `close`.
++	*/
++	writePrimingSSEEvent(connection, message, eventId) {
++		let eventData = "event: mcp-priming\n";
++		eventData += `id: ${eventId}\n`;
++		eventData += `data: ${JSON.stringify(message)}\n\n`;
++		return connection.send(JSON.stringify({
++			type: "cf_mcp_agent_event",
++			event: eventData,
++			eventId,
++			streamId: eventId.slice(0, eventId.lastIndexOf(":"))
++		}));
++	}
++	/**
+ 	* Handles POST requests containing JSON-RPC messages
+ 	*/
+ 	async handlePostRequest(req, parsedBody) {
+@@ -733,6 +1301,22 @@ var StreamableHTTPServerTransport = class {
+ 			};
+ 			connection.setState(postState);
+ 			if (this._eventStore) await agent.setStreamRequestIds(streamId, requestIds);
++			// Emit a priming SSE event as the very first frame on this POST
++			// response stream, before dispatching the request(s). The MCP TS SDK
++			// only auto-reconnects a dropped POST SSE stream when it saw an event
++			// `id:` before the drop (hasPrimingEvent). Without this, a network
++			// blip or edge close mid-call leaves the SDK with hasPrimingEvent
++			// false, so it never issues the recovery GET that replays the
++			// persisted result, and callTool hangs forever. The priming event is
++			// a real event-store entry so its id sorts BEFORE the eventual
++			// response; a reconnect with `last-event-id: <primingId>` replays
++			// everything after it (i.e. the result). See patches/agents patch.
++			// Scoped to tools/call streams: reconnect-with-replay only matters
++			// where the result can outlive the connection (long-running tool
++			// calls). initialize/tools/list resolve in milliseconds and clients
++			// retry them; priming those streams adds a storage write and an
++			// extra SSE frame per request for nothing.
++			if (messages.some((message) => isJSONRPCRequest(message) && message.method === "tools/call")) await this.emitPrimingEvent(agent, connection, streamId);
+ 			for (const message of messages) {
+ 				if (this.messageInterceptor) {
+ 					if (await this.messageInterceptor(message, {
+@@ -760,7 +1344,22 @@ var StreamableHTTPServerTransport = class {
+ 	* when the originating WS has dropped.
+ 	*/
+ 	async sendOnStream(agent, streamId, relatedIds, liveConnection, message, requestId) {
+-		const eventId = await this._eventStore?.storeEvent(streamId, message);
++		// Persistence is best-effort and must never block live delivery: a
++		// storeEvent failure (storage cap, storage outage) used to throw here,
++		// before writeSSEEvent, so the response was neither stored NOR sent and
++		// the client hung on keepalives. Deliver-live-first; a message without
++		// an eventId just isn't replayable after a drop.
++		let eventId;
++		try {
++			eventId = await this._eventStore?.storeEvent(streamId, message);
++		} catch (error) {
++			console.warn(JSON.stringify({
++				event: "mcp_event_store_put_failed",
++				streamId,
++				error: String(error)
++			}));
++			this.onerror?.(error);
++		}
+ 		let shouldClose = false;
+ 		if (isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message)) {
+ 			let responseIds = this._streamResponseIds.get(streamId);
+@@ -777,9 +1376,11 @@ var StreamableHTTPServerTransport = class {
+ 		} catch (error) {
+ 			this.onerror?.(error);
+ 		}
+-		if (shouldClose) {
++		if (shouldClose && !this._eventStore) {
++			await agent.deleteStreamRequestIds(streamId);
++		} else if (shouldClose) {
++			await agent.markStreamUndelivered(streamId);
+ 			await agent.deleteStreamRequestIds(streamId);
+-			if (this._eventStore && isClearableEventStore(this._eventStore)) await this._eventStore.clearStream(streamId);
+ 		}
+ 	}
+ 	async send(message, options) {
+@@ -798,14 +1399,19 @@ var StreamableHTTPServerTransport = class {
+ 	*
+ 	* Sent on exactly one stream, per MCP: "the server MUST send each of
+ 	* its JSON-RPC messages on only one of the connected streams; it MUST
+-	* NOT broadcast the same message across multiple streams."
+-	* `handleGetRequest` supersedes prior standalone connections, so
+-	* there is at most one to send on.
++	* NOT broadcast the same message across multiple streams." A session
++	* may hold several standalone listeners (they attach alongside each
++	* other); the newest attachment is the most likely to have a live
++	* client behind it, so the message goes there.
+ 	*/
+ 	async sendStandalone(message) {
+ 		const agent = this._agent;
+ 		const eventId = await this._eventStore?.storeEvent(STANDALONE_STREAM_ID, message);
+-		const standalone = Array.from(agent.getConnections()).find((conn) => conn.state?._standaloneSse);
++		let standalone;
++		for (const conn of agent.getConnections()) {
++			if (!conn.state?._standaloneSse) continue;
++			if (!standalone || (conn.state._attachedAt ?? 0) > (standalone.state?._attachedAt ?? 0)) standalone = conn;
++		}
+ 		if (standalone) this.writeSSEEvent(standalone, message, eventId);
+ 	}
+ 	/**
+@@ -861,12 +1467,10 @@ var StreamableHTTPServerTransport = class {
+ *
+ * ## Lifecycle
+ *
+-* Each POST tool-call stream's events live only until the final
+-* response is delivered. The transport calls {@link clearStream}
+-* immediately after writing the close frame, so storage growth is
+-* bounded by the in-flight POST streams plus the standalone GET
+-* stream. There is no background sweep — quiescent agents do no work,
+-* and the DO itself dies with the session.
++* Each POST tool-call stream's response events live until the Worker
++* bridge confirms the final SSE write or a reconnect GET replays them.
++* Per-stream storage is capped at 64 events or roughly 2 MB; oldest
++* entries are evicted first.
+ *
+ * Standalone GET stream events (`_GET_stream`) are *not* cleared
+ * automatically; they accumulate for the lifetime of the DO. Bounded
+@@ -893,12 +1497,34 @@ var DurableObjectEventStore = class DurableObjectEventStore {
+ 	}
+ 	async storeEvent(streamId, message) {
+ 		if (streamId.includes(":")) throw new Error(`DurableObjectEventStore: streamId must not contain ':' (got ${JSON.stringify(streamId)})`);
++		// DO storage caps each value at 128 KiB; storage.put of a larger
++		// message throws, and before this guard that throw escaped through
++		// sendOnStream BEFORE the live SSE write, so an oversize response
++		// (e.g. the ~5MB ui:// shell document) was never delivered at all —
++		// the client saw only keepalives. Skip persistence instead: the
++		// event is delivered live without a replay id, which is strictly
++		// better than never delivering it. Undeliverable-if-dropped is the
++		// documented cost, logged so it is visible.
++		let messageBytes = 0;
++		try {
++			messageBytes = new TextEncoder().encode(JSON.stringify(message)).byteLength;
++		} catch {}
++		if (messageBytes > DurableObjectEventStore.MAX_STORABLE_EVENT_BYTES) {
++			console.warn(JSON.stringify({
++				event: "mcp_event_store_skipped_oversize",
++				streamId,
++				messageBytes,
++				limit: DurableObjectEventStore.MAX_STORABLE_EVENT_BYTES
++			}));
++			return void 0;
++		}
+ 		await this.ensureSeqLoaded(streamId);
+ 		const seq = (this.seqByStream.get(streamId) ?? 0) + 1;
+ 		this.seqByStream.set(streamId, seq);
+ 		const eventId = `${streamId}:${seq.toString(16).padStart(DurableObjectEventStore.SEQ_PAD, "0")}`;
+ 		const eventKey = `${DurableObjectEventStore.EVENT_KEY_PREFIX}${eventId}`;
+ 		await this.storage.put(eventKey, message);
++		await this.trimStream(streamId);
+ 		return eventId;
+ 	}
+ 	async getStreamIdForEventId(eventId) {
+@@ -915,9 +1541,59 @@ var DurableObjectEventStore = class DurableObjectEventStore {
+ 			start: startKey,
+ 			limit: DurableObjectEventStore.REPLAY_LIMIT
+ 		});
+-		for (const [key, message] of rows) await send(key.slice(DurableObjectEventStore.EVENT_KEY_PREFIX.length), message);
++		for (const [key, message] of rows) try {
++			await send(key.slice(DurableObjectEventStore.EVENT_KEY_PREFIX.length), message);
++		} catch {}
++		return streamId;
++	}
++	async replayEventsForStream(streamId, { send }) {
++		const prefix = `${DurableObjectEventStore.EVENT_KEY_PREFIX}${streamId}:`;
++		const rows = await this.storage.list({
++			prefix,
++			limit: DurableObjectEventStore.REPLAY_LIMIT
++		});
++		for (const [key, message] of rows) try {
++			await send(key.slice(DurableObjectEventStore.EVENT_KEY_PREFIX.length), message);
++		} catch {}
+ 		return streamId;
+ 	}
++	async trimStream(streamId) {
++		const prefix = `${DurableObjectEventStore.EVENT_KEY_PREFIX}${streamId}:`;
++		const rows = await this.storage.list({
++			prefix,
++			limit: DurableObjectEventStore.REPLAY_LIMIT
++		});
++		let totalBytes = 0;
++		const entries = [...rows].map(([key, message]) => {
++			let bytes = DurableObjectEventStore.MAX_EVENT_BYTES;
++			try {
++				bytes = new TextEncoder().encode(JSON.stringify(message)).byteLength;
++			} catch {}
++			totalBytes += bytes;
++			return { key, bytes };
++		});
++		const deleteKeys = [];
++		// Never evict the newest entry: trimStream runs right after storeEvent
++		// put it, and for a final tool response it is the only copy a recovery
++		// GET can replay. An oversize final response is kept even past the byte
++		// cap; the cap then squeezes out older events instead.
++		while (entries.length > 1 && (entries.length > DurableObjectEventStore.MAX_EVENTS_PER_STREAM || totalBytes > DurableObjectEventStore.MAX_BYTES_PER_STREAM)) {
++			const evicted = entries.shift();
++			if (!evicted) break;
++			deleteKeys.push(evicted.key);
++			totalBytes -= evicted.bytes;
++		}
++		if (deleteKeys.length > 0) {
++			console.warn(JSON.stringify({
++				event: "mcp_event_store_evicted",
++				streamId,
++				evictedCount: deleteKeys.length,
++				remainingCount: entries.length,
++				remainingBytes: totalBytes
++			}));
++			for (let i = 0; i < deleteKeys.length; i += DurableObjectEventStore.DELETE_CHUNK) await this.storage.delete(deleteKeys.slice(i, i + DurableObjectEventStore.DELETE_CHUNK));
++		}
++	}
+ 	/**
+ 	* Drop the event log for a single stream. Called by the transport
+ 	* immediately after a POST's final response has been written to the
+@@ -973,6 +1649,13 @@ DurableObjectEventStore.EVENT_KEY_PREFIX = "__mcp_event__:";
+ DurableObjectEventStore.SEQ_PAD = 16;
+ DurableObjectEventStore.DELETE_CHUNK = 128;
+ DurableObjectEventStore.REPLAY_LIMIT = 1e3;
++DurableObjectEventStore.MAX_EVENTS_PER_STREAM = 64;
++DurableObjectEventStore.MAX_BYTES_PER_STREAM = 2 * 1024 * 1024;
++DurableObjectEventStore.MAX_EVENT_BYTES = 2 * 1024 * 1024;
++// DO storage's per-value hard cap is 128 KiB. The JSON byte length measured in
++// storeEvent is a close proxy for the runtime's serialized size; the margin
++// below it absorbs the difference. Anything larger is delivered live only.
++DurableObjectEventStore.MAX_STORABLE_EVENT_BYTES = 120 * 1024;
+ //#endregion
+ //#region src/mcp/client-transports.ts
+ /**
+@@ -1355,6 +2038,26 @@ function experimental_createMcpHandler(server, options = {}) {
+ }
+ //#endregion
+ //#region src/mcp/index.ts
++/**
++* Normalize a `__mcp_stream_reqs__:` ledger row.
++*
++* Rows were a bare `requestIds` array before they carried an epoch. A row still
++* in that shape can only have been written by an earlier deployment — that is,
++* by an earlier incarnation — so epoch 0, below every real epoch (they start at
++* 1), is exactly the right reading: the orphan sweep retires it. No data
++* migration is needed because a row's whole lifetime is one unanswered POST.
++*/
++function readStreamRequestIdsRow(value) {
++	if (Array.isArray(value)) return {
++		epoch: 0,
++		requestIds: value
++	};
++	if (value !== null && typeof value === "object" && Array.isArray(value.requestIds)) return {
++		epoch: typeof value.epoch === "number" ? value.epoch : 0,
++		requestIds: value.requestIds
++	};
++	return void 0;
++}
+ var McpAgent = class McpAgent extends Agent {
+ 	constructor(..._args) {
+ 		super(..._args);
+@@ -1369,18 +2072,121 @@ var McpAgent = class McpAgent extends Agent {
+ 	async getInitializeRequest() {
+ 		return this.ctx.storage.get("initializeRequest");
+ 	}
+-	/** Persist the `requestIds` for a POST stream. @internal */
++	/**
++	* Monotonic id for THIS Durable Object incarnation, bumped exactly once per
++	* live instance the first time anything asks for it (the promise is
++	* memoized on the instance, so concurrent first callers share one bump).
++	*
++	* A reset — isolate memory/CPU limit, storage timeout, deploy — throws the
++	* instance away and constructs a new one, so the next read bumps again and
++	* every ledger row written by the dead incarnation becomes recognisably
++	* stale.
++	*
++	* Deliberately NOT hung off onStart()/init(): both re-run inside a single
++	* incarnation (a restore-after-idle-dispose calls onStart again), which
++	* would strand still-running work as "stale". onStart does force the first
++	* read, so the stored value is current before any request handler runs and
++	* readers outside this class can compare against it.
++	* @internal
++	*/
++	currentSessionEpoch() {
++		this._sessionEpoch ??= (async () => {
++			const stored = await this.ctx.storage.get(McpAgent.SESSION_EPOCH_KEY);
++			const next = (typeof stored === "number" && Number.isFinite(stored) ? stored : 0) + 1;
++			await this.ctx.storage.put(McpAgent.SESSION_EPOCH_KEY, next);
++			return next;
++		})();
++		return this._sessionEpoch;
++	}
++	/** Persist the `requestIds` for a POST stream, stamped with the incarnation
++	* that accepted them so a reset leaves a recognisable orphan. @internal */
+ 	async setStreamRequestIds(streamId, requestIds) {
+-		await this.ctx.storage.put(`${McpAgent.STREAM_REQS_KEY_PREFIX}${streamId}`, requestIds);
++		const epoch = await this.currentSessionEpoch();
++		await this.ctx.storage.put(`${McpAgent.STREAM_REQS_KEY_PREFIX}${streamId}`, {
++			epoch,
++			requestIds
++		});
+ 	}
+ 	/** Read the persisted `requestIds` for a POST stream. @internal */
+ 	async getStreamRequestIds(streamId) {
+-		return this.ctx.storage.get(`${McpAgent.STREAM_REQS_KEY_PREFIX}${streamId}`);
++		return readStreamRequestIdsRow(await this.ctx.storage.get(`${McpAgent.STREAM_REQS_KEY_PREFIX}${streamId}`))?.requestIds;
++	}
++	/**
++	* Ledger rows stamped by an earlier incarnation: requests dispatched into an
++	* isolate that no longer exists, so nothing will ever produce a response for
++	* them. Read-only — the caller must write the client's error before it
++	* deletes anything. @internal
++	*/
++	async getStaleEpochStreamRequestIds() {
++		const currentEpoch = await this.currentSessionEpoch();
++		const rows = await this.ctx.storage.list({
++			prefix: McpAgent.STREAM_REQS_KEY_PREFIX,
++			limit: 1e3
++		});
++		const stale = [];
++		for (const [key, value] of rows) {
++			const row = readStreamRequestIdsRow(value);
++			if (!row || row.requestIds.length === 0) continue;
++			if (row.epoch >= currentEpoch) continue;
++			stale.push({
++				currentEpoch,
++				epoch: row.epoch,
++				requestIds: row.requestIds,
++				streamId: key.slice(McpAgent.STREAM_REQS_KEY_PREFIX.length)
++			});
++		}
++		return stale;
+ 	}
+ 	/** Drop the persisted `requestIds` for a POST stream. @internal */
+ 	async deleteStreamRequestIds(streamId) {
+ 		await this.ctx.storage.delete(`${McpAgent.STREAM_REQS_KEY_PREFIX}${streamId}`);
+ 	}
++	async markStreamUndelivered(streamId) {
++		await this.ctx.storage.put(`${McpAgent.UNDELIVERED_STREAM_KEY_PREFIX}${streamId}`, true);
++	}
++	async deleteUndeliveredStream(streamId) {
++		await this.ctx.storage.delete(`${McpAgent.UNDELIVERED_STREAM_KEY_PREFIX}${streamId}`);
++	}
++	async getUndeliveredStreamIds() {
++		const rows = await this.ctx.storage.list({
++			prefix: McpAgent.UNDELIVERED_STREAM_KEY_PREFIX,
++			limit: 1e3
++		});
++		return [...rows.keys()].map((key) => key.slice(McpAgent.UNDELIVERED_STREAM_KEY_PREFIX.length));
++	}
++	/** List persisted POST stream request ids for replay and idle accounting. @internal */
++	async getOpenStreamRequestIds() {
++		const rows = await this.ctx.storage.list({
++			prefix: McpAgent.STREAM_REQS_KEY_PREFIX,
++			limit: 1e3
++		});
++		return [...rows].flatMap(([key, value]) => {
++			const row = readStreamRequestIdsRow(value);
++			return row && row.requestIds.length > 0 ? [{
++				epoch: row.epoch,
++				streamId: key.slice(McpAgent.STREAM_REQS_KEY_PREFIX.length),
++				requestIds: row.requestIds
++			}] : [];
++		});
++	}
++	async acknowledgeDeliveredStream(streamId) {
++		await this.deleteStreamRequestIds(streamId);
++		await this.deleteUndeliveredStream(streamId);
++		this._transport?.["_replayInFlight"]?.delete(streamId);
++		const eventStore = this._transport?.["_eventStore"];
++		if (eventStore && isClearableEventStore(eventStore)) await eventStore.clearStream(streamId);
++	}
++	async onMessage(connection, message) {
++		if (typeof message !== "string") return super.onMessage(connection, message);
++		try {
++			const parsed = JSON.parse(message);
++			if (parsed?.type === "cf_mcp_delivery_ack" && typeof parsed.streamId === "string") {
++				await this.acknowledgeDeliveredStream(parsed.streamId);
++				return;
++			}
++		} catch {}
++		return super.onMessage(connection, message);
++	}
+ 	/**
+ 	* Reverse lookup: find which POST stream a given `requestId` belongs
+ 	* to, and return the stream's full `requestIds` list in the same
+@@ -1407,10 +2213,14 @@ var McpAgent = class McpAgent extends Agent {
+ 			limit: STREAM_REQS_SCAN_LIMIT
+ 		});
+ 		if (rows.size === STREAM_REQS_SCAN_LIMIT) console.warn(`McpAgent: getStreamForRequestId hit the ${STREAM_REQS_SCAN_LIMIT}-key scan cap; stale __mcp_stream_reqs__ entries may be accumulating from abandoned POSTs`);
+-		for (const [key, requestIds] of rows) if (requestIds?.includes(requestId)) return {
+-			streamId: key.slice(McpAgent.STREAM_REQS_KEY_PREFIX.length),
+-			requestIds
+-		};
++		for (const [key, value] of rows) {
++			const row = readStreamRequestIdsRow(value);
++			if (!row?.requestIds.includes(requestId)) continue;
++			return {
++				streamId: key.slice(McpAgent.STREAM_REQS_KEY_PREFIX.length),
++				requestIds: row.requestIds
++			};
++		}
+ 	}
+ 	/** Read the transport type for this agent.
+ 	* This relies on the naming scheme being `sse:${sessionId}`,
+@@ -1498,6 +2308,12 @@ var McpAgent = class McpAgent extends Agent {
+ 	}
+ 	/** Sets up the MCP transport and server every time the Agent is started.*/
+ 	async onStart(props) {
++		// Force the incarnation epoch before anything else can read or write the
++		// request-id ledger. partyserver runs onStart inside
++		// blockConcurrencyWhile at every entry point, so from here on the stored
++		// epoch IS this incarnation's, and readers outside this class (the DO's
++		// idle-lease accounting) can compare row epochs against storage directly.
++		await this.currentSessionEpoch();
+ 		if (props) await this.updateProps(props);
+ 		else this.props = await this.ctx.storage.get("props");
+ 		await this.init();
+@@ -1516,23 +2332,36 @@ var McpAgent = class McpAgent extends Agent {
+ 					return;
+ 				}
+ 				break;
+-			case "streamable-http": if (this._transport instanceof StreamableHTTPServerTransport) switch (req.headers.get(MCP_HTTP_METHOD_HEADER)) {
+-				case "POST": {
+-					const payloadHeader = req.headers.get(MCP_MESSAGE_HEADER);
+-					let rawPayload;
+-					if (!payloadHeader) rawPayload = "{}";
+-					else try {
+-						rawPayload = Buffer.from(payloadHeader, "base64").toString("utf-8");
+-					} catch (_error) {
+-						throw new Error("Internal Server Error: Failed to decode MCP message header");
++			case "streamable-http": {
++				if (!(this._transport instanceof StreamableHTTPServerTransport)) {
++					// onStart failed or has not completed: without a transport
++					// the request is never dispatched, so the client would sit
++					// on a silent stream until its own timeout (~30s) and the
++					// session would look bricked. Close the WS so the worker
++					// surfaces an error immediately and the client's retry
++					// lands on a restarted DO that reruns onStart.
++					conn.close(1011, "MCP transport not initialized");
++					return;
++				}
++				switch (req.headers.get(MCP_HTTP_METHOD_HEADER)) {
++					case "POST": {
++						const payloadHeader = req.headers.get(MCP_MESSAGE_HEADER);
++						let rawPayload;
++						if (!payloadHeader) rawPayload = "{}";
++						else try {
++							rawPayload = Buffer.from(payloadHeader, "base64").toString("utf-8");
++						} catch (_error) {
++							throw new Error("Internal Server Error: Failed to decode MCP message header");
++						}
++						const parsedBody = JSON.parse(rawPayload);
++						this._transport.handlePostRequest(req, parsedBody);
++						break;
+ 					}
+-					const parsedBody = JSON.parse(rawPayload);
+-					this._transport?.handlePostRequest(req, parsedBody);
+-					break;
++					case "GET":
++						this._transport.handleGetRequest(req);
++						break;
+ 				}
+-				case "GET":
+-					this._transport?.handleGetRequest(req);
+-					break;
++				break;
+ 			}
+ 		}
+ 	}
+@@ -1697,7 +2526,9 @@ var McpAgent = class McpAgent extends Agent {
+ 	}
+ };
+ McpAgent.STREAM_REQS_KEY_PREFIX = "__mcp_stream_reqs__:";
++McpAgent.UNDELIVERED_STREAM_KEY_PREFIX = "__mcp_undelivered_stream__:";
++McpAgent.SESSION_EPOCH_KEY = "__mcp_session_epoch__";
+ //#endregion
+-export { DurableObjectEventStore, ElicitRequestSchema, MCP_SERVER_ID_MAX_LENGTH, McpAgent, RPCClientTransport, RPCServerTransport, RPC_DO_PREFIX, SSEEdgeClientTransport, StreamableHTTPEdgeClientTransport, WorkerTransport, createMcpHandler, experimental_createMcpHandler, getMcpAuthContext, normalizeServerId };
++export { DurableObjectEventStore, ElicitRequestSchema, MAX_SSE_AGE_MS, MCP_POST_RESPONSE_DEADLINE_MS, MCP_SERVER_ID_MAX_LENGTH, McpAgent, RPCClientTransport, RPCServerTransport, RPC_DO_PREFIX, SSEEdgeClientTransport, StreamableHTTPEdgeClientTransport, WorkerTransport, createMcpHandler, experimental_createMcpHandler, getMcpAuthContext, normalizeServerId };
+ 
+ //# sourceMappingURL=index.js.map
+\ No newline at end of file
