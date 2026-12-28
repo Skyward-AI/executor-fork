@@ -1,0 +1,18 @@
+ 					}
+ 					onError(error).catch(console.error);
+ 				});
+ 					}
+-					onClose().catch(console.error);
++					onClose(event).catch(console.error);
+ 				});
+ 				return new Response(readable, {
+ 					headers: {
+ 					try {
+ 						async function onMessage(ev) {
+ 						onMessage(event).catch(console.error);
+ 					} catch (e) {
+ 						console.error("Error forwarding message to SSE:", e);
+ 					}
+ 				return new Response(readable, {
+ 					headers: {
+ 						"Cache-Control": "no-cache",
