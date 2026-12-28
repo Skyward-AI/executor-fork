@@ -213,7 +213,6 @@ describe("POST bridge: lost-execution visibility", () => {
     const drained = drainResponse(response);
 
     const result = { id: 1, jsonrpc: "2.0" as const, result: { ok: true } };
-
     emitResponse(ws, result);
     await flushMicrotasks();
     emitAbnormalClose(ws);
