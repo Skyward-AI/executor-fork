@@ -1,4 +1,4 @@
-name: Rewrite two-hour patch
+name: Retarget PR 46 head to the two-hour branch
 on:
   push:
     branches:
@@ -6,36 +6,20 @@ on:
 permissions:
   contents: write
 jobs:
-  rewrite:
+  retarget:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           ref: fix/mcp-two-hour-ceiling
           fetch-depth: 0
-      - name: Rewrite patch and push
+      - name: Force-push the two-hour branch onto the PR 46 head branch
         run: |
-          python3 - <<'PY'
-          import subprocess
-          p = "patches/agents@0.17.3.patch"
-          s = open(p, encoding="utf-8").read()
-          repl = [
-              ("+declare const MCP_POST_RESPONSE_DEADLINE_MS = 660000;", "+declare const MCP_POST_RESPONSE_DEADLINE_MS = 7560000;"),
-              ("+*                                    (5 min sandbox execution ceiling)", "+*                                    (120 min sandbox execution ceiling)"),
-              ("+* plus ~60s of margin for DO restore, storage and edge latency. 11 minutes", "+* plus ~60s of margin for DO restore, storage and edge latency. 126 minutes"),
-              ("+* clears 10 min 1 s. Drift is caught by", "+* clears 125 min 1 s (120 min execution + 4 min 1 s approval + 60 s margin). Drift is caught by"),
-              ("+const MCP_POST_RESPONSE_DEADLINE_MS = 11 * 60 * 1000;", "+const MCP_POST_RESPONSE_DEADLINE_MS = 126 * 60 * 1000;"),
-          ]
-          for old, new in repl:
-              assert s.count(old) == 1, "missing or ambiguous: " + old
-              s = s.replace(old, new)
-          open(p, "w", encoding="utf-8").write(s)
-          blob = subprocess.check_output(["git", "hash-object", p], text=True).strip()
-          assert blob == "04bf72b5871e8bc088705012be5b27b92f128d50", "unexpected blob " + blob
-          print("new blob", blob)
-          PY
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add patches/agents@0.17.3.patch
-          git commit -m "fix(mcp): raise the POST response deadline ceiling to 2 hours (126 minutes)"
-          git push origin HEAD:fix/mcp-two-hour-ceiling
+          set -euo pipefail
+          git fetch origin +refs/heads/fix/mcp-two-hour-ceiling:refs/remotes/origin/fix/mcp-two-hour-ceiling
+          git fetch origin +refs/heads/fix/mcp-post-response-deadline-3:refs/remotes/origin/fix/mcp-post-response-deadline-3
+          echo "two-hour branch: $(git rev-parse refs/remotes/origin/fix/mcp-two-hour-ceiling)"
+          echo "PR 46 head before: $(git rev-parse refs/remotes/origin/fix/mcp-post-response-deadline-3)"
+          git push --force origin refs/remotes/origin/fix/mcp-two-hour-ceiling:refs/heads/fix/mcp-post-response-deadline-3
+          echo "PR 46 head after:"
+          git ls-remote origin refs/heads/fix/mcp-post-response-deadline-3
