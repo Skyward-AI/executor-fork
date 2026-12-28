@@ -287,8 +287,8 @@ describe("POST response deadline: drift against the waits it must cover", () => 
 
   /**
    * Read a constant out of another package's source. Deliberately a file read
-   * and not an import: `DEFAULT_TIMEOUT_MS` is private to the dynamic-worker
-   * runtime, the bridge constant that has to cover it lives in a vendored dist
+   * and not an import: `DEFAULT_TIMEOUT_MS` is private to the kernel runtimes,
+   * the bridge constant that has to cover it lives in a vendored dist
    * that can import neither, and this test exists precisely to notice when the
    * two drift apart.
    */
@@ -302,13 +302,22 @@ describe("POST response deadline: drift against the waits it must cover", () => 
     return match?.[1] === undefined ? null : evaluate(match[1], known);
   };
 
-  const RUNTIME_EXECUTOR = "../../../../kernel/runtime-dynamic-worker/src/executor.ts";
+  const RUNTIME_TIMEOUT_SOURCES = [
+    "../../../../kernel/runtime-dynamic-worker/src/executor.ts",
+    "../../../../kernel/runtime-quickjs/src/index.ts",
+    "../../../../kernel/runtime-deno-subprocess/src/index.ts",
+    "../../../../kernel/runtime-workerd-subprocess/src/index.ts",
+  ] as const;
   const TOOL_SERVER = "../../../mcp/src/tool-server.ts";
 
   it("covers the sandbox execution ceiling plus the browser-approval wait plus margin", () => {
-    const sandboxTimeoutMs = readConstant(RUNTIME_EXECUTOR, "DEFAULT_TIMEOUT_MS");
-    expect(sandboxTimeoutMs, `DEFAULT_TIMEOUT_MS not readable from ${RUNTIME_EXECUTOR}`).not.toBe(
-      null,
+    // The bridge has to clear whichever runtime would let a call run longest.
+    const sandboxTimeoutMs = Math.max(
+      ...RUNTIME_TIMEOUT_SOURCES.map((relativePath) => {
+        const timeoutMs = readConstant(relativePath, "DEFAULT_TIMEOUT_MS");
+        expect(timeoutMs, `DEFAULT_TIMEOUT_MS not readable from ${relativePath}`).not.toBe(null);
+        return timeoutMs ?? 0;
+      }),
     );
 
     // The scrape is kept honest by the one constant that IS a public export:
