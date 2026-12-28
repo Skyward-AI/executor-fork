@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import { MCP_POST_RESPONSE_DEADLINE_MS } from "agents/mcp";
 
 import {
   MAX_PAUSED_SESSION_IDLE_MS,
@@ -146,5 +147,16 @@ describe("decideSessionAlarm", () => {
         activeStreamCount: 1,
       }),
     ).toEqual({ kind: "destroy_idle_session" });
+  });
+});
+
+describe("session alarm ceilings", () => {
+  it("keeps the running session ceiling above the bridge response deadline", () => {
+    // A POST may stay unanswered for the runtime execution timeout plus the
+    // browser-approval wait, which MCP_POST_RESPONSE_DEADLINE_MS bounds. The
+    // alarm must not tear down a session with a legitimate 120-minute call.
+    expect(MAX_RUNNING_SESSION_IDLE_MS).toBeGreaterThanOrEqual(
+      SESSION_TIMEOUT_MS + MCP_POST_RESPONSE_DEADLINE_MS,
+    );
   });
 });
